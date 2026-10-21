@@ -35,6 +35,7 @@ import { DevinMcp } from "./devin-mcp.js";
 import { DevinPluginMcp } from "./devin-plugin-mcp.js";
 import { DshMcp } from "./dsh-mcp.js";
 import { FactorydroidMcp } from "./factorydroid-mcp.js";
+import { FirebenderMcp } from "./firebender-mcp.js";
 import { GitlabduoMcp } from "./gitlabduo-mcp.js";
 import { GooseMcp } from "./goose-mcp.js";
 import { GrokcliMcp } from "./grokcli-mcp.js";
@@ -70,6 +71,7 @@ import { VibeMcp } from "./vibe-mcp.js";
 import { VibePluginMcp } from "./vibe-plugin-mcp.js";
 import { WarpMcp } from "./warp-mcp.js";
 import { WarpcliMcp } from "./warpcli-mcp.js";
+import { XumMcp } from "./xum-mcp.js";
 import { ZcodeMcp } from "./zcode-mcp.js";
 import { ZcodePluginMcp } from "./zcode-plugin-mcp.js";
 import { ZedMcp } from "./zed-mcp.js";
@@ -495,6 +497,22 @@ export const toolMcpFactories = new Map<McpProcessorToolTarget, ToolMcpFactory>(
         // https://docs.factory.ai/cli/configuration/mcp
         supportsEnabledTools: false,
         supportsDisabledTools: true,
+      },
+    },
+  ],
+  [
+    "firebender",
+    {
+      // Firebender reads the `mcpServers` key of the project-root
+      // `firebender.json` and of `~/.firebender/firebender.json`. Per-server
+      // tool filters are not part of the documented entry shape.
+      // https://docs.firebender.com/api-reference/syntax
+      class: FirebenderMcp,
+      meta: {
+        supportsProject: true,
+        supportsGlobal: true,
+        supportsEnabledTools: false,
+        supportsDisabledTools: false,
       },
     },
   ],
@@ -959,6 +977,23 @@ export const toolMcpFactories = new Map<McpProcessorToolTarget, ToolMcpFactory>(
         supportsProject: false,
         supportsGlobal: true,
         supportsEnabledTools: false,
+        supportsDisabledTools: false,
+      },
+    },
+  ],
+  [
+    "xum",
+    {
+      // Xum reads `~/.xum/mcp.jsonc` (user) and the repo override
+      // `.xum/mcp.jsonc` (project): a `servers` map of stdio command strings
+      // or `{ transport, url, headers }` remote entries. `toolAllowlist` maps
+      // the canonical `enabledTools`; there is no per-server deny list.
+      // https://xum.cdr.dev/config/mcp-servers
+      class: XumMcp,
+      meta: {
+        supportsProject: true,
+        supportsGlobal: true,
+        supportsEnabledTools: true,
         supportsDisabledTools: false,
       },
     },

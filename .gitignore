@@ -317,6 +317,8 @@ rulesync.local.jsonc
 **/.factory/rules/
 **/DESIGN.md
 **/.factory/threat-model.md
+**/.firebender/AGENTS.md
+**/.firebender/rules/
 **/.goosehints
 **/.hermes.md
 **/.gitlab/duo/chat-rules.md
@@ -344,6 +346,7 @@ rulesync.local.jsonc
 **/.tabnine/guidelines/
 **/.takt/facets/policies/
 **/.trae/rules/
+**/.xum/AGENTS.md
 **/.devin/rules/
 **/.rules
 **/.agents/commands/
@@ -359,6 +362,7 @@ rulesync.local.jsonc
 **/.github/prompts/
 **/.cursor/commands/
 **/.factory/commands/
+**/.firebender/commands/
 **/.goose/recipes/
 **/.grok/commands/
 **/.junie/commands/
@@ -380,6 +384,7 @@ rulesync.local.jsonc
 **/.devin/skills/
 **/.warp/skills/
 **/.zcode/commands/
+**/.android-studio/skills/
 **/.augment/skills/
 **/.bob/skills/
 **/.claude/skills/
@@ -396,6 +401,7 @@ rulesync.local.jsonc
 **/.factory/skills/**
 !**/.factory/skills/review-guidelines/
 !**/.factory/skills/review-guidelines/SKILL.md
+**/.firebender/skills/
 **/.goose/skills/
 **/.grok/skills/
 **/.junie/skills/
@@ -415,6 +421,7 @@ rulesync.local.jsonc
 **/.takt/facets/knowledge/
 **/.trae/skills/
 **/.vibe/skills/
+**/.xum/skills/
 **/.zcode/skills/
 **/.dsh/skills/
 **/.agents/agents/
@@ -432,6 +439,7 @@ rulesync.local.jsonc
 **/.deepagents/agents/
 **/.devin/agents/
 **/.factory/droids/
+**/.firebender/agents/
 **/.goose/agents/
 **/.hermes/rulesync/subagents/
 **/.grok/agents/
@@ -449,6 +457,7 @@ rulesync.local.jsonc
 **/.tabnine/agent/agents/
 **/.takt/facets/personas/
 **/.vibe/agents/
+**/.xum/agents/
 **/.zcode/agents/
 **/.ai/mcp/mcp.json
 **/.agents/mcp_config.json
@@ -474,10 +483,12 @@ rulesync.local.jsonc
 **/.roo/mcp.json
 **/.trae/mcp.json
 **/.warp/.mcp.json
+**/.xum/mcp.jsonc
 **/.devin/mcp_config.json
 **/.amp/plugins/rulesync-hooks.ts
 **/.agents/hooks.json
 **/.cursor/hooks.json
+**/.firebender/hooks.json
 **/.codewhale/hooks.toml
 **/.codex/hooks.json
 **/.github/hooks/copilot-hooks.json
@@ -502,6 +513,7 @@ rulesync.local.jsonc
 **/.cursor/cli.json
 **/.pi/settings.json
 **/.aiignore
+**/.aiexclude
 **/.geminiignore
 **/.augmentignore
 **/.bobignore

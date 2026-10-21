@@ -1362,6 +1362,27 @@ const CRUSH_CONFIG_DECLARATION: SharedConfigFileDeclaration = {
 };
 
 /**
+ * Firebender's `firebender.json`, shared by the project (`<project>/firebender.json`)
+ * and personal (`~/.firebender/firebender.json`) spellings so a policy edit
+ * lands on both. The file also carries `rules`, `commands`, `mcpEnvFile`,
+ * `worktrees` and `useCursorRules` keys rulesync does not own, so every writer
+ * refuses to read-modify-write a file it could not parse. Each feature owns
+ * one whole top-level key: `ignore` (recomputed from `.rulesync/.aiignore`),
+ * `mcpServers` (the complete server map) and `agents` (recomputed from the
+ * existing list, with the entries for rulesync's own agent directory replaced).
+ * https://docs.firebender.com/api-reference/syntax
+ */
+const FIREBENDER_CONFIG_DECLARATION: SharedConfigFileDeclaration = {
+  format: "json",
+  invalidRootPolicy: "error",
+  features: {
+    ignore: { kind: "replace-owned-keys", ownedKeys: ["ignore"] },
+    subagents: { kind: "replace-owned-keys", ownedKeys: ["agents"] },
+    mcp: { kind: "replace-owned-keys", ownedKeys: ["mcpServers"] },
+  },
+};
+
+/**
  * What the two Claude Code settings files have in common: both are plain JSON,
  * and both validate against the one published schema, which the gateway
  * points every file it writes at. `.claude/settings.local.json` is the same
@@ -1614,6 +1635,20 @@ export const SHARED_CONFIG_OWNERSHIP: Readonly<Record<string, SharedConfigFileDe
       mcp: { kind: "replace-owned-keys", ownedKeys: ["servers"] },
     },
   },
+  // Xum MCP config (`.xum/mcp.jsonc` in a repo, `~/.xum/mcp.jsonc` for the
+  // user): a JSONC document whose `servers` map rulesync owns. Xum's own
+  // Settings → MCP screen writes `enabledPluginServers` (Agent Plugin consent)
+  // into the user file, so every other top-level key is preserved and a file
+  // that does not fully parse is refused rather than rewritten.
+  // https://xum.cdr.dev/config/mcp-servers
+  ".xum/mcp.jsonc": {
+    format: "jsonc",
+    invalidRootPolicy: "error",
+    jsoncParseErrors: "error",
+    features: {
+      mcp: { kind: "replace-owned-keys", ownedKeys: ["servers"] },
+    },
+  },
   // Qwen Code settings: `permissions` is recomputed from the existing file
   // (unmanaged-tool entries preserved, managed ones replaced) before being
   // applied, and so are the `tools`/`security`/`skills`/`general` override groups and the MCP
@@ -1712,6 +1747,8 @@ export const SHARED_CONFIG_OWNERSHIP: Readonly<Record<string, SharedConfigFileDe
   // full by the writer and retracted with an explicit `undefined`.
   "crush.json": CRUSH_CONFIG_DECLARATION,
   ".config/crush/crush.json": CRUSH_CONFIG_DECLARATION,
+  "firebender.json": FIREBENDER_CONFIG_DECLARATION,
+  ".firebender/firebender.json": FIREBENDER_CONFIG_DECLARATION,
   // IBM Bob settings: the hooks feature owns `hooks` in both the project file
   // (`.bob/settings.json`) and the user file (`~/.bob/settings/settings.json`);
   // the permissions feature owns `approval` and `autoApprove` in the user file

@@ -20,7 +20,8 @@
     ".gitignore",
     "docs/**",
     ".rulesync/**",
-    "src/generated/**"
+    "src/generated/**",
+    "patches/**"
   ],
   "words": [
     "bunx",
@@ -133,6 +134,7 @@
     "lossiness",
     "Blocklist",
     "aiassistant",
+    "androidstudio",
     "anthropics",
     "agentrequested",
     "agentsignore",
@@ -247,6 +249,7 @@
     "existingdir",
     "extglob",
     "factorydroid",
+    "firebender",
     "Factorydroid",
     "FASTMCP",
     "fdir",

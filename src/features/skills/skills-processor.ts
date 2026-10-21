@@ -35,6 +35,7 @@ import { AgentsmdSkill } from "./agentsmd-skill.js";
 import { AgentsSkillsSkill } from "./agentsskills-skill.js";
 import { AiassistantSkill } from "./aiassistant-skill.js";
 import { AmpSkill } from "./amp-skill.js";
+import { AndroidstudioSkill } from "./androidstudio-skill.js";
 import { AntigravityCliSkill } from "./antigravity-cli-skill.js";
 import { AntigravityIdeSkill } from "./antigravity-ide-skill.js";
 import { AntigravityPluginSkill } from "./antigravity-plugin-skill.js";
@@ -59,6 +60,7 @@ import { DevinPluginSkill } from "./devin-plugin-skill.js";
 import { DevinSkill } from "./devin-skill.js";
 import { DshSkill } from "./dsh-skill.js";
 import { FactorydroidSkill } from "./factorydroid-skill.js";
+import { FirebenderSkill } from "./firebender-skill.js";
 import { GitlabduoSkill } from "./gitlabduo-skill.js";
 import { GooseSkill } from "./goose-skill.js";
 import { GrokcliSkill } from "./grokcli-skill.js";
@@ -103,6 +105,7 @@ import { TraeSkill } from "./trae-skill.js";
 import { VibePluginSkill } from "./vibe-plugin-skill.js";
 import { VibeSkill } from "./vibe-skill.js";
 import { WarpSkill } from "./warp-skill.js";
+import { XumSkill } from "./xum-skill.js";
 import { ZcodePluginSkill } from "./zcode-plugin-skill.js";
 import { ZcodeSkill } from "./zcode-skill.js";
 import { ZedSkill } from "./zed-skill.js";
@@ -271,6 +274,16 @@ export const toolSkillFactories = new Map<SkillsProcessorToolTarget, ToolSkillFa
       // https://www.jetbrains.com/help/ai-assistant/agent-skills.html
       class: AiassistantSkill,
       meta: { supportsProject: true, supportsSimulated: false, supportsGlobal: false },
+    },
+  ],
+  [
+    "androidstudio",
+    {
+      // Gemini in Android Studio (Quail 1+) loads Agent Skills from
+      // `.android-studio/skills/` at the project root or in the home directory.
+      // https://developer.android.com/studio/gemini/skills
+      class: AndroidstudioSkill,
+      meta: { supportsProject: true, supportsSimulated: false, supportsGlobal: true },
     },
   ],
   [
@@ -482,6 +495,16 @@ export const toolSkillFactories = new Map<SkillsProcessorToolTarget, ToolSkillFa
       // (project) and ~/.factory/skills/ (global).
       // https://docs.factory.ai/cli/configuration/skills
       class: FactorydroidSkill,
+      meta: { supportsProject: true, supportsSimulated: false, supportsGlobal: true },
+    },
+  ],
+  [
+    "firebender",
+    {
+      // Firebender reads <name>/SKILL.md directories from .firebender/skills/
+      // (project) and ~/.firebender/skills/ (user).
+      // https://docs.firebender.com/api-reference/skills
+      class: FirebenderSkill,
       meta: { supportsProject: true, supportsSimulated: false, supportsGlobal: true },
     },
   ],
@@ -767,6 +790,16 @@ export const toolSkillFactories = new Map<SkillsProcessorToolTarget, ToolSkillFa
     "warp",
     {
       class: WarpSkill,
+      meta: { supportsProject: true, supportsSimulated: false, supportsGlobal: true },
+    },
+  ],
+  [
+    "xum",
+    {
+      // Xum skills are directories (`<name>/SKILL.md`) under `.xum/skills/`
+      // (project) / `~/.xum/skills/` (user).
+      // https://xum.cdr.dev/agents/agent-skills
+      class: XumSkill,
       meta: { supportsProject: true, supportsSimulated: false, supportsGlobal: true },
     },
   ],

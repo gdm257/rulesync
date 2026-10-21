@@ -35,6 +35,7 @@ import {
 
 const ignoreGenerateTargets = [
   { target: "cursor", outputPath: ".cursorignore", format: "plaintext" as const },
+  { target: "firebender", outputPath: "firebender.json", format: "json" as const },
   {
     target: "claudecode",
     outputPath: join(".claude", "settings.json"),
@@ -64,6 +65,7 @@ const ignoreGenerateTargets = [
   },
   { target: "junie", outputPath: ".aiignore", format: "plaintext" as const },
   { target: "aiassistant", outputPath: ".aiignore", format: "plaintext" as const },
+  { target: "androidstudio", outputPath: ".aiexclude", format: "plaintext" as const },
   { target: "augmentcode", outputPath: ".augmentignore", format: "plaintext" as const },
   { target: "codebuff", outputPath: ".codebuffignore", format: "plaintext" as const },
   { target: "bob", outputPath: ".bobignore", format: "plaintext" as const },
@@ -158,6 +160,10 @@ credentials/
           extends: "workspace",
           deny: ["**/tmp/**", "**/credentials/**", "**/*.secret", "**/*.secret/**"],
         });
+      } else if (format === "json" && target === "firebender") {
+        // Firebender keeps the patterns in the `ignore` key of firebender.json.
+        const parsed = JSON.parse(generatedContent);
+        expect(parsed.ignore).toEqual(["tmp/", "credentials/", "*.secret"]);
       } else if (format === "json" && target === "zed") {
         // Zed uses JSON format with private_files
         const parsed = JSON.parse(generatedContent);
@@ -226,6 +232,7 @@ credentials/
     { target: "kiro-ide", orphanPath: KIRO_IGNORE_FILE_NAME },
     { target: "lettacode", orphanPath: join(".letta", ".lettaignore") },
     { target: "junie", orphanPath: ".aiignore" },
+    { target: "androidstudio", orphanPath: ".aiexclude" },
     { target: "augmentcode", orphanPath: ".augmentignore" },
     { target: "codebuff", orphanPath: ".codebuffignore" },
     { target: "bob", orphanPath: ".bobignore" },
@@ -306,6 +313,7 @@ describe("E2E: ignore (import)", () => {
     { target: "kiro-ide", sourcePath: KIRO_IGNORE_FILE_NAME },
     { target: "lettacode", sourcePath: join(".letta", ".lettaignore") },
     { target: "junie", sourcePath: ".aiignore" },
+    { target: "androidstudio", sourcePath: ".aiexclude" },
     { target: "augmentcode", sourcePath: ".augmentignore" },
     { target: "codebuff", sourcePath: ".codebuffignore" },
     { target: "bob", sourcePath: ".bobignore" },
@@ -324,6 +332,23 @@ credentials/
     await writeFileContent(join(testDir, sourcePath), ignoreContent);
 
     await runImport({ target, features: "ignore" });
+
+    const importedContent = await readFileContent(
+      join(testDir, RULESYNC_AIIGNORE_RELATIVE_FILE_PATH),
+    );
+    expect(importedContent).toContain("tmp/");
+    expect(importedContent).toContain("credentials/");
+  });
+
+  it("should import firebender ignore from the ignore key of firebender.json", async () => {
+    const testDir = getTestDir();
+
+    await writeFileContent(
+      join(testDir, "firebender.json"),
+      JSON.stringify({ ignore: ["tmp/", "credentials/"], useCursorRules: false }),
+    );
+
+    await runImport({ target: "firebender", features: "ignore" });
 
     const importedContent = await readFileContent(
       join(testDir, RULESYNC_AIIGNORE_RELATIVE_FILE_PATH),
@@ -388,6 +413,7 @@ describe("E2E: ignore (global mode)", () => {
       outputPath: join(getZedGlobalDir(), ZED_SETTINGS_FILE_NAME),
     },
     { target: "grokcli", outputPath: join(GROKCLI_DIR, GROKCLI_SANDBOX_FILE_NAME) },
+    { target: "firebender", outputPath: join(".firebender", "firebender.json") },
   ] as const;
 
   it("global matrix must cover every native global ignore tool target", () => {

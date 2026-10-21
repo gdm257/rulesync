@@ -35,6 +35,7 @@ const rulesRootTargets = [
   { target: "codexcli", outputPath: "AGENTS.md" },
   { target: "commandcode", outputPath: "AGENTS.md" },
   { target: "qoder", outputPath: "AGENTS.md" },
+  { target: "xum", outputPath: join(".xum", "AGENTS.md") },
   { target: "grokcli", outputPath: "AGENTS.md" },
   { target: "gitlabduo", outputPath: join(".gitlab", "duo", "chat-rules.md") },
   { target: "hermesagent", outputPath: ".hermes.md" },
@@ -76,6 +77,7 @@ const rulesRootTargets = [
   { target: "continue", outputPath: "AGENTS.md" },
   { target: "pool", outputPath: "AGENTS.md" },
   { target: "dsh", outputPath: "AGENTS.md" },
+  { target: "firebender", outputPath: join(".firebender", "AGENTS.md") },
 ] as const;
 
 // Tools that emit every rule as a directory entry.
@@ -100,6 +102,7 @@ const rulesNonRootTargets = [
   { target: "codewhale", outputPath: join(".codewhale", "rules", "overview.md") },
   { target: "takt", outputPath: join(".takt", "facets", "policies", "overview.md") },
   { target: "omp", outputPath: join(".omp", "rules", "overview.md") },
+  { target: "firebender", outputPath: join(".firebender", "rules", "overview.mdc") },
 ] as const;
 
 describe("E2E: rules", () => {
@@ -1781,6 +1784,7 @@ describe("E2E: rules (import)", () => {
     { target: "codexcli", sourcePath: "AGENTS.md", importedFileName: "overview.md" },
     { target: "commandcode", sourcePath: "AGENTS.md", importedFileName: "overview.md" },
     { target: "qoder", sourcePath: "AGENTS.md", importedFileName: "overview.md" },
+    { target: "xum", sourcePath: join(".xum", "AGENTS.md"), importedFileName: "overview.md" },
     {
       target: "copilot",
       sourcePath: join(".github", "copilot-instructions.md"),
@@ -1894,6 +1898,16 @@ describe("E2E: rules (import)", () => {
       importedFileName: "overview.md",
     },
     { target: "zed", sourcePath: ".rules", importedFileName: "overview.md" },
+    {
+      target: "firebender",
+      sourcePath: join(".firebender", "AGENTS.md"),
+      importedFileName: "overview.md",
+    },
+    {
+      target: "firebender",
+      sourcePath: join(".firebender", "rules", "overview.mdc"),
+      importedFileName: "overview.md",
+    },
   ])("should import $target rules", async ({ target, sourcePath, importedFileName }) => {
     const testDir = getTestDir();
 
@@ -2021,6 +2035,7 @@ const rulesGlobalTargets = [
   { target: "codexcli", outputPath: join(".codex", "AGENTS.md") },
   { target: "commandcode", outputPath: join(".commandcode", "AGENTS.md") },
   { target: "qoder", outputPath: join(".qoder", "AGENTS.md") },
+  { target: "xum", outputPath: join(".xum", "AGENTS.md") },
   { target: "grokcli", outputPath: join(".grok", "AGENTS.md") },
   { target: "gitlabduo", outputPath: join(".gitlab", "duo", "chat-rules.md") },
   { target: "amp", outputPath: join(".config", "amp", "AGENTS.md") },
@@ -2059,6 +2074,7 @@ const rulesGlobalTargets = [
   { target: "continue", outputPath: join(".continue", "rules", "AGENTS.md") },
   { target: "pool", outputPath: join(".config", "poolside", "AGENTS.md") },
   { target: "dsh", outputPath: join(".dsh", "AGENTS.md") },
+  { target: "firebender", outputPath: join(".firebender", "AGENTS.md") },
 ] as const;
 
 describe("E2E: rules (global mode)", () => {
@@ -2226,6 +2242,7 @@ globs: ["src/**/*"]
     { target: "commandcode", outputPath: join(".commandcode", "AGENTS.md") },
     { target: "junie", outputPath: join(".junie", "AGENTS.md") },
     { target: "pi", outputPath: join(".pi", "agent", "AGENTS.md") },
+    { target: "xum", outputPath: join(".xum", "AGENTS.md") },
   ] as const)(
     "should fold $target non-root rules into its global root file",
     async ({ target, outputPath }) => {
