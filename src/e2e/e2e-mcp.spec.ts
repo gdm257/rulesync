@@ -59,6 +59,7 @@ const mcpGenerateTargets = [
   { target: "mimocode", outputPath: join(".mimocode", "mimocode.jsonc") },
   { target: "omp", outputPath: join(".omp", "mcp.json") },
   { target: "opencode", outputPath: "opencode.jsonc" },
+  { target: "opencodev1", outputPath: "opencode.jsonc" },
   { target: "pi", outputPath: join(".pi", "mcp.json") },
   { target: "pool", outputPath: join(".poolside", "settings.yaml") },
   { target: "deepagents", outputPath: join(".deepagents", ".mcp.json") },
@@ -284,6 +285,32 @@ describe("E2E: mcp", () => {
     );
     expect(imported.mcpServers.github.enabledTools).toEqual(["create_issue", "list_issues"]);
     expect(imported.mcpServers.github.tools).toBeUndefined();
+  });
+
+  it("should keep factorydroid enabledTools and disabledTools in both directions", async () => {
+    const testDir = getTestDir();
+
+    // Droid reads both per-server filters (https://docs.factory.com/harness/mcp);
+    // the processor used to strip `enabledTools`, so the server loaded every tool.
+    const server = { command: "srv", enabledTools: ["t1"], disabledTools: ["t2"] };
+    await writeFileContent(
+      join(testDir, RULESYNC_MCP_RELATIVE_FILE_PATH),
+      JSON.stringify({ mcpServers: { filtered: server } }),
+    );
+
+    await runGenerate({ target: "factorydroid", features: "mcp" });
+
+    const generated = JSON.parse(await readFileContent(join(testDir, ".factory", "mcp.json")));
+    expect(generated.mcpServers.filtered.enabledTools).toEqual(["t1"]);
+    expect(generated.mcpServers.filtered.disabledTools).toEqual(["t2"]);
+
+    await runImport({ target: "factorydroid", features: "mcp" });
+
+    const imported = JSON.parse(
+      await readFileContent(join(testDir, RULESYNC_MCP_RELATIVE_FILE_PATH)),
+    );
+    expect(imported.mcpServers.filtered.enabledTools).toEqual(["t1"]);
+    expect(imported.mcpServers.filtered.disabledTools).toEqual(["t2"]);
   });
 
   it("should translate deepagents MCP transports and tool filters in both directions", async () => {
@@ -533,6 +560,11 @@ describe("E2E: mcp", () => {
     },
     {
       target: "opencode",
+      outputPath: "opencode.jsonc",
+      content: JSON.stringify({ theme: "dark", mcp: {} }, null, 2),
+    },
+    {
+      target: "opencodev1",
       outputPath: "opencode.jsonc",
       content: JSON.stringify({ theme: "dark", mcp: {} }, null, 2),
     },
@@ -1044,6 +1076,7 @@ const mcpGlobalTargets = [
   { target: "omp", outputPath: join(".omp", "agent", "mcp.json") },
   { target: "openclaw", outputPath: join(".openclaw", "openclaw.json") },
   { target: "opencode", outputPath: join(".config", "opencode", "opencode.jsonc") },
+  { target: "opencodev1", outputPath: join(".config", "opencode", "opencode.jsonc") },
   { target: "pi", outputPath: join(".pi", "agent", "mcp.json") },
   { target: "pool", outputPath: join(".config", "poolside", "settings.yaml") },
   { target: "codexcli", outputPath: join(".codex", "config.toml") },
@@ -1114,7 +1147,7 @@ describe("E2E: mcp (global mode)", () => {
     });
   });
 
-  it("should generate and import the Kimi Code global MCP timeout defaults", async () => {
+  it("should generate and import the Kimi Code global MCP [mcp] defaults", async () => {
     const projectDir = getProjectDir();
     const homeDir = getHomeDir();
 
@@ -1124,7 +1157,7 @@ describe("E2E: mcp (global mode)", () => {
       join(projectDir, RULESYNC_MCP_RELATIVE_FILE_PATH),
       JSON.stringify({
         mcpServers: { remote: { type: "http", url: "https://example.com/mcp" } },
-        "kimi-code": { startupTimeoutMs: 45000, toolTimeoutMs: 90000 },
+        "kimi-code": { startupTimeoutMs: 45000, toolTimeoutMs: 90000, defaultDeferred: true },
       }),
     );
 
@@ -1138,7 +1171,11 @@ describe("E2E: mcp (global mode)", () => {
     const generated = smolToml.parse(
       await readFileContent(join(homeDir, ".kimi-code", "config.toml")),
     );
-    expect(generated.mcp).toEqual({ startup_timeout_ms: 45000, tool_timeout_ms: 90000 });
+    expect(generated.mcp).toEqual({
+      startup_timeout_ms: 45000,
+      tool_timeout_ms: 90000,
+      default_deferred: true,
+    });
     // The servers themselves stay in mcp.json.
     expect(
       JSON.parse(await readFileContent(join(homeDir, ".kimi-code", "mcp.json"))).mcpServers.remote
@@ -1155,7 +1192,11 @@ describe("E2E: mcp (global mode)", () => {
     const imported = JSON.parse(
       await readFileContent(join(homeDir, RULESYNC_MCP_RELATIVE_FILE_PATH)),
     );
-    expect(imported["kimi-code"]).toEqual({ startupTimeoutMs: 45000, toolTimeoutMs: 90000 });
+    expect(imported["kimi-code"]).toEqual({
+      startupTimeoutMs: 45000,
+      toolTimeoutMs: 90000,
+      defaultDeferred: true,
+    });
   });
 
   it("should merge dsh MCP rows into ~/.dsh/cordis.patch.yml and import them back", async () => {

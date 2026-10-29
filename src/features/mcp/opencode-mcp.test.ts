@@ -11,6 +11,7 @@ import { ensureDir, writeFileContent } from "../../utils/file.js";
 import type { Logger } from "../../utils/logger.js";
 import { lowerOpencodeV2Mcp } from "../opencode-config.js";
 import { isOpencodeTransportServer, OpencodeMcp } from "./opencode-mcp.js";
+import { Opencodev1Mcp } from "./opencodev1-mcp.js";
 import { RulesyncMcp } from "./rulesync-mcp.js";
 
 describe("OpencodeMcp", () => {
@@ -461,6 +462,29 @@ describe("OpencodeMcp", () => {
       expect(logger.warn).toHaveBeenCalledWith(
         'OpenCode merges ".opencode/opencode.json" over the generated "opencode.jsonc", so its values for these generated entries take precedence: "mcp" > "test-server".',
       );
+    });
+
+    it("should warn that OpenCode 2.x cannot connect an SSE server, but not OpenCode 1.x", async () => {
+      const rulesyncMcp = new RulesyncMcp({
+        relativeDirPath: RULESYNC_RELATIVE_DIR_PATH,
+        relativeFilePath: ".mcp.json",
+        fileContent: JSON.stringify({
+          mcpServers: {
+            legacy: { type: "sse", url: "https://example.com/sse" },
+            modern: { type: "http", url: "https://example.com/mcp" },
+          },
+        }),
+      });
+      const v2Logger = { warn: vi.fn() } as unknown as Logger;
+      await OpencodeMcp.fromRulesyncMcp({ outputRoot: testDir, rulesyncMcp, logger: v2Logger });
+      expect(v2Logger.warn).toHaveBeenCalledTimes(1);
+      expect(v2Logger.warn).toHaveBeenCalledWith(
+        expect.stringContaining('server "legacy" uses the SSE transport'),
+      );
+
+      const v1Logger = { warn: vi.fn() } as unknown as Logger;
+      await Opencodev1Mcp.fromRulesyncMcp({ outputRoot: testDir, rulesyncMcp, logger: v1Logger });
+      expect(v1Logger.warn).not.toHaveBeenCalled();
     });
 
     it("should create instance from RulesyncMcp with default parameters", async () => {
@@ -1383,7 +1407,7 @@ describe("OpencodeMcp", () => {
       expect((exportedJson as any).version).toBeUndefined();
     });
 
-    it("should convert remote type to sse", () => {
+    it("should convert remote type to http for OpenCode 2.x and sse for OpenCode 1.x", () => {
       const jsonData = {
         mcp: {
           "remote-server": {
@@ -1404,11 +1428,12 @@ describe("OpencodeMcp", () => {
 
       const rulesyncMcp = opencodeMcp.toRulesyncMcp();
 
+      // OpenCode 2.x connects a remote server over Streamable HTTP only.
       expect(JSON.parse(rulesyncMcp.getFileContent())).toEqual({
         $schema: RULESYNC_MCP_SCHEMA_URL,
         mcpServers: {
           "remote-server": {
-            type: "sse",
+            type: "http",
             url: "https://example.com/mcp",
             headers: {
               Authorization: "Bearer token",
@@ -1416,6 +1441,16 @@ describe("OpencodeMcp", () => {
           },
         },
       });
+
+      // OpenCode 1.x falls back to SSE, so its remote server stays `sse`.
+      const v1Mcp = new Opencodev1Mcp({
+        relativeDirPath: ".",
+        relativeFilePath: "opencode.json",
+        fileContent: JSON.stringify(jsonData),
+      });
+      expect(
+        JSON.parse(v1Mcp.toRulesyncMcp().getFileContent()).mcpServers["remote-server"].type,
+      ).toBe("sse");
     });
 
     it("should convert disabled servers (enabled: false -> disabled: true)", () => {
@@ -1698,7 +1733,7 @@ describe("OpencodeMcp", () => {
         $schema: RULESYNC_MCP_SCHEMA_URL,
         mcpServers: {
           "remote-server": {
-            type: "sse",
+            type: "http",
             url: "https://example.com/mcp",
             enabledTools: ["fetch"],
             disabledTools: ["search"],
@@ -2789,7 +2824,7 @@ describe("OpencodeMcp", () => {
   });
 
   describe("servers OpenCode cannot express", () => {
-    it("should skip a server with no reachable transport instead of writing an empty command", async () => {
+    it("should skip a server with no reachable transport instead of writing an empty command (OpenCode V1)", async () => {
       // `{type: "local", command: []}` is a server OpenCode cannot start, and
       // this adapter throws reading it back — so the file one generate wrote
       // would break the next import. `toggled` is the shape a `{"enabled":
@@ -2810,7 +2845,7 @@ describe("OpencodeMcp", () => {
         }),
       });
 
-      const opencodeMcp = await OpencodeMcp.fromRulesyncMcp({
+      const opencodeMcp = await Opencodev1Mcp.fromRulesyncMcp({
         outputRoot: testDir,
         rulesyncMcp,
         logger: mockLogger,
@@ -2852,7 +2887,7 @@ describe("OpencodeMcp", () => {
     });
   });
   describe("legacy {enabled}-only entries", () => {
-    it("writes a toggle back so a disabled server is not switched on again", async () => {
+    it("writes a toggle back so a disabled server is not switched on again (OpenCode V1)", async () => {
       await writeFileContent(
         join(testDir, "opencode.json"),
         JSON.stringify({
@@ -2878,14 +2913,14 @@ describe("OpencodeMcp", () => {
       });
 
       const json = (
-        await OpencodeMcp.fromRulesyncMcp({ outputRoot: testDir, rulesyncMcp })
+        await Opencodev1Mcp.fromRulesyncMcp({ outputRoot: testDir, rulesyncMcp })
       ).getJson() as { mcp?: Record<string, unknown> };
 
       expect(json.mcp?.["builtin-server"]).toEqual({ enabled: false });
       expect(json.mcp?.["local-one"]).toMatchObject({ type: "local" });
     });
 
-    it("keeps the toggle already on disk when the canonical server states no disabled", async () => {
+    it("keeps the toggle already on disk when the canonical server states no disabled (OpenCode V1)", async () => {
       await writeFileContent(
         join(testDir, "opencode.json"),
         JSON.stringify({ mcp: { "builtin-server": { enabled: false } } }),
@@ -2900,7 +2935,7 @@ describe("OpencodeMcp", () => {
       });
 
       const json = (
-        await OpencodeMcp.fromRulesyncMcp({ outputRoot: testDir, rulesyncMcp })
+        await Opencodev1Mcp.fromRulesyncMcp({ outputRoot: testDir, rulesyncMcp })
       ).getJson() as { mcp?: Record<string, unknown> };
 
       // Writing `enabled: true` for a server that never asked to be enabled
@@ -3123,7 +3158,7 @@ describe("OpencodeMcp", () => {
           timeout: 8000,
           disabledTools: ["write"],
         },
-        docs: { type: "sse", url: "https://example.com/mcp" },
+        docs: { type: "http", url: "https://example.com/mcp" },
       });
     });
 
@@ -3187,7 +3222,7 @@ describe("OpencodeMcp", () => {
       );
     });
 
-    it("should keep a toggle under the mcp.servers envelope on generate", async () => {
+    it("should keep a toggle under the mcp.servers envelope on generate (OpenCode V1)", async () => {
       await writeFileContent(
         join(testDir, "opencode.json"),
         JSON.stringify({ mcp: { servers: { shared: { enabled: false } } } }),
@@ -3198,7 +3233,7 @@ describe("OpencodeMcp", () => {
         fileContent: JSON.stringify({ mcpServers: { shared: {} } }),
       });
 
-      const opencodeMcp = await OpencodeMcp.fromRulesyncMcp({ outputRoot: testDir, rulesyncMcp });
+      const opencodeMcp = await Opencodev1Mcp.fromRulesyncMcp({ outputRoot: testDir, rulesyncMcp });
 
       expect(opencodeMcp.getJson().mcp).toEqual({ shared: { enabled: false } });
     });
@@ -3219,7 +3254,7 @@ describe("OpencodeMcp", () => {
       });
     });
 
-    it("should round-trip a V2-shaped opencode.json to the flat V1 shape, warning about what is lost", async () => {
+    it("should round-trip a V2-shaped opencode.json to the flat V1 shape, warning about what is lost (OpenCode V1)", async () => {
       await writeFileContent(
         join(testDir, "opencode.json"),
         JSON.stringify({
@@ -3239,8 +3274,8 @@ describe("OpencodeMcp", () => {
       );
       const mockLogger = { warn: vi.fn() } as unknown as Logger;
 
-      const imported = await OpencodeMcp.fromFile({ outputRoot: testDir });
-      const generated = await OpencodeMcp.fromRulesyncMcp({
+      const imported = await Opencodev1Mcp.fromFile({ outputRoot: testDir });
+      const generated = await Opencodev1Mcp.fromRulesyncMcp({
         outputRoot: testDir,
         rulesyncMcp: imported.toRulesyncMcp(),
         logger: mockLogger,
@@ -3395,7 +3430,7 @@ describe("OpencodeMcp", () => {
       },
     );
 
-    it("should quote the server name and dropped keys of a toggle written for a transport-less server", async () => {
+    it("should quote the server name and dropped keys of a toggle written for a transport-less server (OpenCode V1)", async () => {
       const mockLogger = { warn: vi.fn() } as unknown as Logger;
       const rulesyncMcp = new RulesyncMcp({
         relativeDirPath: RULESYNC_RELATIVE_DIR_PATH,
@@ -3405,7 +3440,7 @@ describe("OpencodeMcp", () => {
         }),
       });
 
-      await OpencodeMcp.fromRulesyncMcp({ outputRoot: testDir, rulesyncMcp, logger: mockLogger });
+      await Opencodev1Mcp.fromRulesyncMcp({ outputRoot: testDir, rulesyncMcp, logger: mockLogger });
 
       expect(mockLogger.warn).toHaveBeenCalledTimes(1);
       const message = vi.mocked(mockLogger.warn).mock.calls[0]?.[0] ?? "";
@@ -3546,5 +3581,158 @@ describe("OpencodeMcp retraction (issue #2562)", () => {
     });
 
     expect(JSON.parse(mcp.getFileContent())).toEqual({ other: 1 });
+  });
+
+  describe('configShape "v2"', () => {
+    const v2Options = { configShape: "v2" };
+    const makeRulesyncMcp = (mcpServers: Record<string, unknown>) =>
+      new RulesyncMcp({
+        relativeDirPath: RULESYNC_RELATIVE_DIR_PATH,
+        relativeFilePath: "mcp.json",
+        fileContent: JSON.stringify({ mcpServers }),
+      });
+
+    it("should write servers under mcp.servers with disabled only when disabled", async () => {
+      const opencodeMcp = await OpencodeMcp.fromRulesyncMcp({
+        outputRoot: testDir,
+        rulesyncMcp: makeRulesyncMcp({
+          fs: { type: "stdio", command: "npx", args: ["fs"], env: { A: "${A}" } },
+          off: { type: "stdio", command: "off", disabled: true },
+          web: {
+            type: "http",
+            url: "https://example.com/mcp",
+            timeout: 5000,
+            oauth: { clientId: "id", callbackPort: 8080 },
+            protocol: "auto",
+            codemode: false,
+          },
+        }),
+        featureOptions: v2Options,
+      });
+
+      expect(opencodeMcp.validate().success).toBe(true);
+      expect(JSON.parse(opencodeMcp.getFileContent())).toEqual({
+        mcp: {
+          servers: {
+            fs: { type: "local", command: ["npx", "fs"], environment: { A: "{env:A}" } },
+            off: { type: "local", command: ["off"], disabled: true },
+            web: {
+              type: "remote",
+              url: "https://example.com/mcp",
+              timeout: { catalog: 5000, execution: 5000 },
+              oauth: { client_id: "id", callback_port: 8080 },
+              protocol: "auto",
+              codemode: false,
+            },
+          },
+        },
+      });
+    });
+
+    it("should write the V1 flat map for OpenCode V1 by default and for OpenCode with configShape v1", async () => {
+      const rulesyncMcp = makeRulesyncMcp({ fs: { type: "stdio", command: "fs" } });
+      const expected = { mcp: { fs: { type: "local", command: ["fs"], enabled: true } } };
+
+      const v1Default = await Opencodev1Mcp.fromRulesyncMcp({ outputRoot: testDir, rulesyncMcp });
+      const withV1 = await OpencodeMcp.fromRulesyncMcp({
+        outputRoot: testDir,
+        rulesyncMcp,
+        featureOptions: { configShape: "v1" },
+      });
+      const v2Default = await OpencodeMcp.fromRulesyncMcp({ outputRoot: testDir, rulesyncMcp });
+
+      expect(JSON.parse(v1Default.getFileContent())).toEqual(expected);
+      expect(JSON.parse(withV1.getFileContent())).toEqual(expected);
+      expect(JSON.parse(v2Default.getFileContent())).toEqual({
+        mcp: { servers: { fs: { type: "local", command: ["fs"] } } },
+      });
+    });
+
+    it("should round-trip a V2-shaped opencode.json without changing its shape or warning", async () => {
+      const config = {
+        mcp: {
+          timeout: { startup: 45000 },
+          servers: {
+            x: {
+              type: "remote",
+              url: "https://example.com/mcp",
+              oauth: { client_id: "a", auth_server_metadata_url: "https://auth.example.com" },
+              timeout: { startup: 1000, catalog: 9000 },
+              protocol: "2026-07-28",
+              codemode: false,
+            },
+            y: {
+              type: "remote",
+              url: "https://example.com/y",
+              timeout: { catalog: 7000, execution: 7000 },
+            },
+            fs: { type: "local", command: ["npx", "fs"], disabled: true },
+          },
+        },
+      };
+      await writeFileContent(join(testDir, "opencode.json"), JSON.stringify(config));
+      const mockLogger = { warn: vi.fn() } as unknown as Logger;
+
+      const imported = await OpencodeMcp.fromFile({ outputRoot: testDir });
+      const generated = await OpencodeMcp.fromRulesyncMcp({
+        outputRoot: testDir,
+        rulesyncMcp: imported.toRulesyncMcp(),
+        logger: mockLogger,
+        featureOptions: v2Options,
+      });
+
+      expect(JSON.parse(generated.getFileContent())).toEqual(config);
+      expect(mockLogger.warn).not.toHaveBeenCalled();
+    });
+
+    it("should move flat V1 entries of an existing file under mcp.servers", async () => {
+      await writeFileContent(
+        join(testDir, "opencode.json"),
+        JSON.stringify({ mcp: { fs: { type: "local", command: ["fs"], enabled: false } } }),
+      );
+      const mockLogger = { warn: vi.fn() } as unknown as Logger;
+
+      const imported = await OpencodeMcp.fromFile({ outputRoot: testDir });
+      const generated = await OpencodeMcp.fromRulesyncMcp({
+        outputRoot: testDir,
+        rulesyncMcp: imported.toRulesyncMcp(),
+        logger: mockLogger,
+        featureOptions: v2Options,
+      });
+
+      expect(JSON.parse(generated.getFileContent())).toEqual({
+        mcp: { servers: { fs: { type: "local", command: ["fs"], disabled: true } } },
+      });
+      expect(mockLogger.warn).not.toHaveBeenCalled();
+    });
+
+    it("should skip a transport-less server with a warning, as V2 has no toggle entry", async () => {
+      const mockLogger = { warn: vi.fn() } as unknown as Logger;
+
+      const generated = await OpencodeMcp.fromRulesyncMcp({
+        outputRoot: testDir,
+        rulesyncMcp: makeRulesyncMcp({
+          shared: { disabled: true },
+          fs: { type: "stdio", command: "fs" },
+        }),
+        logger: mockLogger,
+        featureOptions: v2Options,
+      });
+
+      expect(JSON.parse(generated.getFileContent())).toEqual({
+        mcp: { servers: { fs: { type: "local", command: ["fs"] } } },
+      });
+      expect(mockLogger.warn).toHaveBeenCalledWith(expect.stringContaining("no toggle-only entry"));
+    });
+
+    it("should reject an unknown configShape", async () => {
+      await expect(
+        OpencodeMcp.fromRulesyncMcp({
+          outputRoot: testDir,
+          rulesyncMcp: makeRulesyncMcp({}),
+          featureOptions: { configShape: "v3" },
+        }),
+      ).rejects.toThrow('`configShape` must be either "v1" or "v2"');
+    });
   });
 });

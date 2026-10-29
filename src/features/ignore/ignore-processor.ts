@@ -125,9 +125,10 @@ const ignoreProcessorGlobalToolTargets: ToolTarget[] = [
   // Kilo's global ignore file is the legacy `~/.kilocode/.kilocodeignore`.
   "kilo",
   "kiro",
-  // Not `kiro-cli`: Kiro's docs mark the global `~/.kiro/settings/kiroignore`
-  // as IDE-only, so the CLI never reads it.
+  // Kiro CLI reads the global `~/.kiro/settings/kiroignore` too (Kiro's
+  // capability matrix lists only CLI V3); the file is shared with `kiro-ide`.
   // https://kiro.dev/docs/kiroignore/
+  "kiro-cli",
   "kiro-ide",
   "reasonix",
   "zed",
@@ -181,11 +182,6 @@ export class IgnoreProcessor extends FeatureProcessor {
     this.getFactory = getFactory;
     this.featureOptions = featureOptions;
     this.global = global;
-  }
-
-  async writeToolIgnoresFromRulesyncIgnores(rulesyncIgnores: RulesyncIgnore[]): Promise<void> {
-    const toolIgnores = await this.convertRulesyncFilesToToolFiles(rulesyncIgnores);
-    await this.writeAiFiles(toolIgnores);
   }
 
   /**
@@ -317,6 +313,7 @@ export class IgnoreProcessor extends FeatureProcessor {
       rulesyncIgnore,
       options: this.featureOptions,
       global: this.global,
+      logger: this.logger,
     });
 
     const auxiliaryFiles = await factory.class.getAuxiliaryFiles?.({

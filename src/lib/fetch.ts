@@ -13,8 +13,11 @@ import {
 import { ChecksProcessor } from "../features/checks/checks-processor.js";
 import { CommandsProcessor } from "../features/commands/commands-processor.js";
 import { HooksProcessor } from "../features/hooks/hooks-processor.js";
+import { RulesyncHooks } from "../features/hooks/rulesync-hooks.js";
 import { IgnoreProcessor } from "../features/ignore/ignore-processor.js";
 import { McpProcessor } from "../features/mcp/mcp-processor.js";
+import { RulesyncMcp } from "../features/mcp/rulesync-mcp.js";
+import { RulesyncPermissions } from "../features/permissions/rulesync-permissions.js";
 import { RulesProcessor } from "../features/rules/rules-processor.js";
 import { SkillsProcessor } from "../features/skills/skills-processor.js";
 import { SubagentsProcessor } from "../features/subagents/subagents-processor.js";
@@ -44,6 +47,7 @@ import {
 import { formatError } from "../utils/error.js";
 import {
   applyFileMode,
+  assertPathResolvesInsideRoot,
   checkPathTraversal,
   createTempDirectory,
   directoryExists,
@@ -55,6 +59,7 @@ import {
   writeFileContent,
 } from "../utils/file.js";
 import type { Logger } from "../utils/logger.js";
+import { getRulesyncSourceCandidates } from "../utils/rulesync-source-path.js";
 import { GitHubClient, GitHubClientError } from "./github-client.js";
 import {
   listDirectoryRecursive,
@@ -111,13 +116,15 @@ type FeatureProcessor = {
  * Process feature conversion for a single feature type
  * @param processor - The processor to use for loading and converting files
  * @param outputDir - Output directory for converted files
+ * @param outputRoot - Root every converted file must resolve inside
  * @returns The paths of converted files
  */
 async function processFeatureConversion(params: {
   processor: FeatureProcessor;
   outputDir: string;
+  outputRoot: string;
 }): Promise<{ paths: string[] }> {
-  const { processor, outputDir } = params;
+  const { processor, outputDir, outputRoot } = params;
   const paths: string[] = [];
 
   const toolFiles = await processor.loadToolFiles();
@@ -126,9 +133,16 @@ async function processFeatureConversion(params: {
   }
 
   const rulesyncFiles = await processor.convertToolFilesToRulesyncFiles(toolFiles);
-  for (const file of rulesyncFiles) {
+  const outputs = rulesyncFiles.map((file) => {
     const relativePath = join(file.getRelativeDirPath(), file.getRelativeFilePath());
-    const outputPath = join(outputDir, relativePath);
+    return { file, relativePath, outputPath: join(outputDir, relativePath) };
+  });
+  // As in fetchFiles: refuse, before anything is written, an output that a
+  // symbolic link already in the project leads outside the output root.
+  for (const { outputPath } of outputs) {
+    await assertPathResolvesInsideRoot({ rootPath: outputRoot, targetPath: outputPath });
+  }
+  for (const { file, relativePath, outputPath } of outputs) {
     await writeFileContent(outputPath, file.getFileContent());
     paths.push(relativePath);
   }
@@ -140,6 +154,7 @@ async function processFeatureConversion(params: {
  * Convert fetched tool-specific files to rulesync format
  * @param tempDir - Temporary directory containing tool-specific files
  * @param outputDir - Output directory for rulesync files
+ * @param outputRoot - Root every converted file must resolve inside
  * @param target - Tool target to convert from
  * @param features - Features to convert
  * @returns Number of converted files and their paths
@@ -147,11 +162,12 @@ async function processFeatureConversion(params: {
 async function convertFetchedFilesToRulesync(params: {
   tempDir: string;
   outputDir: string;
+  outputRoot: string;
   target: ToolTarget;
   features: Feature[];
   logger: Logger;
 }): Promise<FeatureConversionResult> {
-  const { tempDir, outputDir, target, features, logger } = params;
+  const { tempDir, outputDir, outputRoot, target, features, logger } = params;
   const convertedPaths: string[] = [];
 
   // Feature conversion configurations
@@ -217,7 +233,7 @@ async function convertFetchedFilesToRulesync(params: {
       continue;
     }
     const processor = config.createProcessor();
-    const result = await processFeatureConversion({ processor, outputDir });
+    const result = await processFeatureConversion({ processor, outputDir, outputRoot });
     convertedPaths.push(...result.paths);
   }
 
@@ -594,6 +610,78 @@ function validateSkillSelectionOptions(params: {
         "Use --skills <names> to select skills non-interactively.",
     );
   }
+}
+
+/**
+ * Source file names of the single-file features, in the order the loaders
+ * pick them (recommended `.jsonc` first, then the legacy spellings).
+ */
+const SINGLE_FILE_FEATURE_CANDIDATES: readonly (readonly string[])[] = [
+  RulesyncMcp.getSettablePaths(),
+  RulesyncHooks.getSettablePaths(),
+  RulesyncPermissions.getSettablePaths(),
+].map((paths) =>
+  getRulesyncSourceCandidates({ paths }).map((candidate) => candidate.relativeFilePath),
+);
+
+/**
+ * Map each single-file feature (mcp, hooks, permissions) onto the one local
+ * file its loader will actually read.
+ *
+ * A feature's source can live under several names, and the loader reads the
+ * first that exists. Writing each remote file under its own name would let a
+ * remote `hooks.jsonc` land next to a local `hooks.json` and silently take over
+ * from it — even under `--conflict skip`, whose existence check only looked at
+ * the remote's exact name. So per feature only the remote candidate the loader
+ * would choose is fetched, and it is written over the local candidate already
+ * in effect (under its remote name when there is none). The conflict check
+ * that follows then sees that existing file.
+ */
+async function resolveSingleFileFeatureDestinations(params: {
+  files: CollectedFile[];
+  outputBasePath: string;
+  logger: Logger;
+}): Promise<CollectedFile[]> {
+  const { files, outputBasePath, logger } = params;
+  const replacements = new Map<CollectedFile, string | null>();
+
+  for (const candidates of SINGLE_FILE_FEATURE_CANDIDATES) {
+    const remote = files.filter((file) => candidates.includes(file.relativePath));
+    const chosen = candidates
+      .map((name) => remote.find((file) => file.relativePath === name))
+      .find((file) => file !== undefined);
+    if (chosen === undefined) continue;
+
+    let destination = chosen.relativePath;
+    for (const name of candidates) {
+      if (await fileExists(join(outputBasePath, name))) {
+        destination = name;
+        break;
+      }
+    }
+
+    for (const file of remote) {
+      if (file !== chosen) {
+        logger.info(
+          `Not fetching ${quoteForLog(file.relativePath)}: ${quoteForLog(chosen.relativePath)} takes precedence.`,
+        );
+        replacements.set(file, null);
+      }
+    }
+    if (destination !== chosen.relativePath) {
+      logger.info(
+        `Writing remote ${quoteForLog(chosen.relativePath)} to ${quoteForLog(destination)}, the local source in effect.`,
+      );
+      replacements.set(chosen, destination);
+    }
+  }
+
+  return files.flatMap((file) => {
+    const replacement = replacements.get(file);
+    if (replacement === undefined) return [file];
+    if (replacement === null) return [];
+    return [{ ...file, relativePath: replacement }];
+  });
 }
 
 /**
@@ -1653,10 +1741,15 @@ export async function fetchFiles(params: FetchParams): Promise<FetchSummary> {
     logger,
   });
 
-  const filesToFetch = await applySkillSelection({
+  const selectedFiles = await applySkillSelection({
     files: collectedFiles,
     requestedSkills,
     interactive,
+    outputBasePath,
+    logger,
+  });
+  const filesToFetch = await resolveSingleFileFeatureDestinations({
+    files: selectedFiles,
     outputBasePath,
     logger,
   });
@@ -1687,6 +1780,16 @@ export async function fetchFiles(params: FetchParams): Promise<FetchSummary> {
     });
 
     validateFileSize(relativePath, size);
+  }
+
+  // checkPathTraversal above is textual only. Refuse, before anything is
+  // written, a target that a symbolic link already in the project (a
+  // symlinked `.rulesync/skills/<name>`, say) leads outside the output root.
+  for (const { relativePath } of filesToFetch) {
+    await assertPathResolvesInsideRoot({
+      rootPath: outputRoot,
+      targetPath: join(outputBasePath, relativePath),
+    });
   }
 
   // Process files in parallel with concurrency control
@@ -1966,6 +2069,7 @@ async function fetchAndConvertToolFiles(params: {
     const { converted, convertedPaths } = await convertFetchedFilesToRulesync({
       tempDir,
       outputDir: outputBasePath,
+      outputRoot,
       target,
       features: enabledFeatures,
       logger,

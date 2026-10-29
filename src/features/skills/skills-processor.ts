@@ -77,6 +77,7 @@ import { MimocodeSkill } from "./mimocode-skill.js";
 import { MusecodeSkill } from "./musecode-skill.js";
 import { OmpSkill } from "./omp-skill.js";
 import { OpenCodeSkill } from "./opencode-skill.js";
+import { Opencodev1Skill } from "./opencodev1-skill.js";
 import { PiSkill } from "./pi-skill.js";
 import { PoolSkill } from "./pool-skill.js";
 import { QoderSkill } from "./qoder-skill.js";
@@ -97,7 +98,7 @@ import {
   ToolSkillFromFlatFileParams,
   ToolSkillFromRulesyncSkillParams,
   ToolSkillSettablePaths,
-  isAgentSkillsInteropRoot,
+  isLenientImportSkillRoot,
   toolSkillImportRoots,
   toolSkillSearchRoots,
 } from "./tool-skill.js";
@@ -215,9 +216,10 @@ type ToolSkillFactory = {
      * reason (unparseable YAML, invalid frontmatter, unreadable files) — is
      * warned about and skipped instead of aborting the whole import run.
      * Covers both directory-form skills and `fromFlatFile` loaders.
-     * Independent of this flag, the Agent Skills interop roots
-     * (`.agents/skills/` and equivalents — see
-     * {@link isAgentSkillsInteropRoot}) are always imported leniently.
+     * Independent of this flag, the lenient import roots (the Agent Skills
+     * interop roots such as `.agents/skills/`, and Amp's
+     * `~/.config/amp/skills/` — see {@link isLenientImportSkillRoot}) are
+     * always imported leniently.
      */
     lenientImport?: boolean;
   };
@@ -656,6 +658,13 @@ export const toolSkillFactories = new Map<SkillsProcessorToolTarget, ToolSkillFa
     "opencode",
     {
       class: OpenCodeSkill,
+      meta: { supportsProject: true, supportsSimulated: false, supportsGlobal: true },
+    },
+  ],
+  [
+    "opencodev1",
+    {
+      class: Opencodev1Skill,
       meta: { supportsProject: true, supportsSimulated: false, supportsGlobal: true },
     },
   ],
@@ -1188,7 +1197,7 @@ export class SkillsProcessor extends DirFeatureProcessor {
       const relativeDirPath = typeof root === "string" ? root : root.relativeDirPath;
       const isConfiguredRoot = configuredRootPaths.has(relativeDirPath);
       // A root the tool's own config points at is arbitrary user territory,
-      // the Agent Skills interop roots hold foreign-authored skills, and tools
+      // the lenient import roots hold foreign-authored skills, and tools
       // flagged `lenientImport` follow a lenient-validation rule for every root
       // (the Agent Skills guide's prescription, or the tool's own loader keeping
       // the other skills when one is broken, as Claude Code does) — in all three cases
@@ -1197,7 +1206,7 @@ export class SkillsProcessor extends DirFeatureProcessor {
       const isLenientRoot =
         isConfiguredRoot ||
         factory.meta.lenientImport === true ||
-        isAgentSkillsInteropRoot(relativeDirPath);
+        isLenientImportSkillRoot(relativeDirPath);
       const skillsDirPath = join(rootOutputRoot, relativeDirPath);
       if (!(await directoryExists(skillsDirPath))) {
         continue;

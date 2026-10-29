@@ -1,7 +1,5 @@
 import { dirname, join, relative, resolve } from "node:path";
 
-import { RULESYNC_RELATIVE_DIR_PATH } from "../constants/rulesync-paths.js";
-import type { DeletedPath } from "../lib/orphan-sweep.js";
 import {
   companionFileContentsEquivalent,
   fileContentsEquivalent,
@@ -21,9 +19,9 @@ import {
   removeFile,
   restoreMissingExecutableBit,
   toPosixPath,
+  writeLandingPath,
   writeFileBuffer,
   writeFileContent,
-  writeLandingPath,
 } from "../utils/file.js";
 import { stringifyFrontmatter } from "../utils/frontmatter.js";
 import { type Logger, warnOnceWithFallback } from "../utils/logger.js";
@@ -81,34 +79,11 @@ function locateInOwnRoot(params: { aiDir: AiDir; dirPath: string; outputRoot: st
 }
 
 export abstract class DirFeatureProcessor extends RulesyncSourceConsumer {
-  protected readonly outputRoot: string;
-  /**
-   * Ordered, non-empty list of rulesync source-tree directories. Each entry
-   * is a source tree itself — the directory that directly contains
-   * feature subdirectories (`rules/`, `skills/`, …) and single-file
-   * features (`mcp.jsonc`, `hooks.jsonc`, …). Later entries take precedence
-   * when two trees supply the same relative path. Defaults to
-   * `[join(process.cwd(), ".rulesync")]`.
-   *
-   * The singular user-facing alias (`inputRoot` in `rulesync.jsonc` / the
-   * `--input-root` CLI flag / `GenerateOptions.inputRoot`) is deprecated
-   * and collapsed into `[join(inputRoot, ".rulesync")]` before it ever
-   * reaches a processor.
-   */
-  protected readonly inputRoots: readonly [string, ...string[]];
-  protected readonly dryRun: boolean;
   protected readonly avoidBlockScalars: boolean;
-  protected readonly allowSymlinkEscape: boolean;
-  protected readonly logger: Logger;
-  /**
-   * Paths the orphan sweeps deleted (or, under `--dry-run`, would delete),
-   * relative to the output root like the paths `writeAiDirs` reports.
-   */
-  private readonly removedPaths: DeletedPath[] = [];
   constructor({
-    outputRoot = process.cwd(),
+    outputRoot,
     inputRoots,
-    dryRun = false,
+    dryRun,
     avoidBlockScalars = false,
     allowSymlinkEscape = false,
     logger,
@@ -120,19 +95,9 @@ export abstract class DirFeatureProcessor extends RulesyncSourceConsumer {
     allowSymlinkEscape?: boolean;
     logger: Logger;
   }) {
-    super();
+    super({ outputRoot, inputRoots, dryRun, logger, allowSymlinkEscape });
 
-    this.outputRoot = outputRoot;
-
-    this.inputRoots =
-      inputRoots !== undefined && inputRoots.length > 0
-        ? [inputRoots[0]!, ...inputRoots.slice(1)]
-        : [join(process.cwd(), RULESYNC_RELATIVE_DIR_PATH)];
-
-    this.dryRun = dryRun;
     this.avoidBlockScalars = avoidBlockScalars;
-    this.allowSymlinkEscape = allowSymlinkEscape;
-    this.logger = logger;
   }
 
   abstract loadRulesyncDirs(): Promise<AiDir[]>;
@@ -196,12 +161,6 @@ export abstract class DirFeatureProcessor extends RulesyncSourceConsumer {
     );
   }
 
-  /** A dry-run preview names a write through an escaping link by its landing. */
-  private async dryRunLanding(targetPath: string): Promise<string> {
-    if (!this.allowSymlinkEscape) return targetPath;
-    return (await writeLandingPath(targetPath)) ?? targetPath;
-  }
-
   /**
    * Once converted to rulesync/tool dirs, write them to the filesystem.
    * Returns the number of directories written.
@@ -210,6 +169,12 @@ export abstract class DirFeatureProcessor extends RulesyncSourceConsumer {
    * a directory has changed, ALL files in that directory are rewritten. This is
    * an intentional design decision to ensure consistency within directory units.
    */
+  /** A dry-run preview names a write through an escaping link by its landing. */
+  private async dryRunLanding(targetPath: string): Promise<string> {
+    if (!this.allowSymlinkEscape) return targetPath;
+    return (await writeLandingPath(targetPath)) ?? targetPath;
+  }
+
   async writeAiDirs(aiDirs: AiDir[]): Promise<WriteResult> {
     let changedCount = 0;
     const changedPaths: string[] = [];
@@ -674,15 +639,6 @@ export abstract class DirFeatureProcessor extends RulesyncSourceConsumer {
     }
 
     return paths.size;
-  }
-
-  /**
-   * The paths the orphan sweeps deleted, or would have deleted under
-   * `--dry-run`, so a preview and the run it previews report the same list.
-   * A deleted directory is listed once, by its own path.
-   */
-  getRemovedPaths(): readonly DeletedPath[] {
-    return this.removedPaths;
   }
 
   /**

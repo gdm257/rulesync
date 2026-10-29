@@ -14,7 +14,7 @@ import type { Logger } from "../../utils/logger.js";
 import { compact } from "../../utils/object.js";
 import { lookupOwn } from "../../utils/own-lookup.js";
 import { quoteValueForWarning } from "../../utils/quote-value.js";
-import { isPlainObject } from "../../utils/type-guards.js";
+import { isPlainObject, isStringArray } from "../../utils/type-guards.js";
 import { anchorDotPaths, importProjectDirVariable } from "./hook-command-paths.js";
 
 type ToolMatcherEntry = {
@@ -69,6 +69,12 @@ export type ToolHooksConverterConfig = {
     readonly tool: string;
     /** Emit only on `command` hooks, for a field the tool documents there only. */
     readonly commandOnly?: boolean;
+    /**
+     * Canonical events the tool honours the field on; unrestricted when absent.
+     * On any other event the field is dropped in both directions, with a
+     * warning for a value that would have changed what the hook does.
+     */
+    readonly events?: ReadonlySet<string>;
   }>;
   /**
    * Per-hook boolean fields a tool spells as a keyword rather than a boolean
@@ -134,10 +140,40 @@ export type ToolHooksConverterConfig = {
    * for tool-specific opaque strings such as Claude Code's `if` condition.
    */
   stringPassthroughFields?: ReadonlyArray<{
-    readonly canonical: "if" | "statusMessage" | "commandWindows" | "shell";
+    readonly canonical:
+      | "if"
+      | "statusMessage"
+      | "commandWindows"
+      | "shell"
+      | "rewakeMessage"
+      | "rewakeSummary";
     readonly tool: string;
     /** Emit only on `command` hooks, for a field the tool documents there only. */
     readonly commandOnly?: boolean;
+    /**
+     * The length the tool caps the value at (Qoder truncates `rewakeSummary`
+     * to 300 characters). A longer value is still emitted, with a warning that
+     * the tool will shorten it. The raw string length is measured by default;
+     * with {@link collapseWhitespaceForLength} set, the normalized length is
+     * measured instead.
+     */
+    readonly maxLength?: number;
+    /**
+     * Measure {@link maxLength} after collapsing every whitespace run to one
+     * space and trimming, the way the tool normalizes the value before capping
+     * it; the original value is still emitted. Whitespace is JavaScript's `\s`
+     * (Unicode whitespace included), matching Qoder CLI's own
+     * `value.replace(/\s+/g, " ").trim().slice(0, 300)` for `rewakeSummary`.
+     */
+    readonly collapseWhitespaceForLength?: boolean;
+    /**
+     * A boolean command-hook flag the tool reads the field only alongside
+     * (Qoder's `rewakeMessage` / `rewakeSummary` apply to `asyncRewake` hooks
+     * only). A value on a hook without the flag set to `true` is still
+     * emitted, with a warning that the tool will ignore it. The flag is read
+     * from the canonical definition, so it must share the canonical name.
+     */
+    readonly onlyWithFlag?: "asyncRewake";
   }>;
   /**
    * Per-hook string-array fields to carry through the round-trip. Only arrays
@@ -464,7 +500,27 @@ type PassthroughFieldSpec = {
   readonly canonical: string;
   readonly tool: string;
   readonly commandOnly?: boolean;
+  readonly maxLength?: number;
+  readonly collapseWhitespaceForLength?: boolean;
+  readonly onlyWithFlag?: "asyncRewake";
+  readonly events?: ReadonlySet<string>;
 };
+
+/** Whether a field restricted to some events applies on this one. */
+function isEventApplicable({
+  events,
+  eventName,
+}: {
+  events: ReadonlySet<string> | undefined;
+  eventName: string;
+}): boolean {
+  return events === undefined || events.has(eventName);
+}
+
+/** Quote and comma-join a set of names (events, hook types) for a warning. */
+function describeEvents(names: ReadonlySet<string>): string {
+  return [...names].map((name) => `"${name}"`).join(", ");
+}
 
 /**
  * Whether a field registered for `command` hooks only applies to this hook.
@@ -516,7 +572,15 @@ function emitPassthroughFields<TValue>({
   isValid: PassthroughValidator;
   warn?: (message: string) => void;
 }): Record<string, TValue> {
-  for (const { canonical, tool, commandOnly } of fields) {
+  for (const {
+    canonical,
+    tool,
+    commandOnly,
+    maxLength,
+    collapseWhitespaceForLength,
+    onlyWithFlag,
+    events,
+  } of fields) {
     const value = def[canonical];
     if (value === undefined) {
       continue;
@@ -528,6 +592,17 @@ function emitPassthroughFields<TValue>({
       );
       continue;
     }
+    if (events !== undefined && !isEventApplicable({ events, eventName })) {
+      // A `false` there is the tool's own default, so omitting it changes
+      // nothing and needs no warning.
+      if (value !== false) {
+        warn?.(
+          `Dropping "${canonical}" from a "${hookType}" hook on "${eventName}": this tool honours ` +
+            `"${tool}" on ${describeEvents(events)} only, so it is not generated.`,
+        );
+      }
+      continue;
+    }
     if (!isValid({ value, canonical })) {
       // The canonical schema is looser than some tool fields (it lets an `env`
       // key hold `=`, which a tool would rebuild into a different variable),
@@ -536,13 +611,33 @@ function emitPassthroughFields<TValue>({
         `Dropping "${canonical}" from a "${hookType}" hook on "${eventName}": ` +
           `${quoteValueForWarning(value)} is not a value this tool can express as "${tool}".`,
       );
+      continue;
+    }
+    if (onlyWithFlag !== undefined && def[onlyWithFlag] !== true) {
+      warn?.(
+        `"${canonical}" on a "${hookType}" hook on "${eventName}" has no effect without ` +
+          `"${onlyWithFlag}": true; this tool reads "${tool}" only on "${onlyWithFlag}" hooks.`,
+      );
+    }
+    if (maxLength !== undefined && typeof value === "string") {
+      const length = collapseWhitespaceForLength
+        ? value.replace(/\s+/g, " ").trim().length
+        : value.length;
+      if (length > maxLength) {
+        const measured = collapseWhitespaceForLength ? " after collapsing whitespace" : "";
+        warn?.(
+          `"${canonical}" on a "${hookType}" hook on "${eventName}" is ${length} characters long${measured}; ` +
+            `this tool caps "${tool}" at ${maxLength} characters and will shorten it.`,
+        );
+      }
     }
   }
   return Object.fromEntries(
     fields
       .filter(
-        ({ canonical, commandOnly }) =>
+        ({ canonical, commandOnly, events }) =>
           isFieldApplicable({ commandOnly, hookType }) &&
+          isEventApplicable({ events, eventName }) &&
           isValid({ value: def[canonical], canonical }),
       )
       .map(({ canonical, tool }) => [tool, def[canonical] as TValue]),
@@ -559,6 +654,7 @@ function emitPassthroughFields<TValue>({
 function importPassthroughFields<TValue>({
   h,
   hookType,
+  eventName,
   fields,
   isValid,
   describeInvalid,
@@ -566,13 +662,17 @@ function importPassthroughFields<TValue>({
 }: {
   h: Record<string, unknown>;
   hookType: HookType;
+  eventName: string;
   fields: readonly PassthroughFieldSpec[];
   isValid: PassthroughValidator;
   describeInvalid?: (args: { tool: string; canonical: string; value: unknown }) => string;
   warn?: (message: string) => void;
 }): Record<string, TValue> {
-  const applicable = fields.filter(({ commandOnly }) =>
+  const typeApplicable = fields.filter(({ commandOnly }) =>
     isFieldApplicable({ commandOnly, hookType }),
+  );
+  const applicable = typeApplicable.filter(({ events }) =>
+    isEventApplicable({ events, eventName }),
   );
   const skipped = fields.filter(({ commandOnly }) => !isFieldApplicable({ commandOnly, hookType }));
   // Warned rather than dropped silently, for the callers that thread a logger
@@ -583,6 +683,20 @@ function importPassthroughFields<TValue>({
       warn?.(
         `Dropping "${tool}" from an imported "${hookType}" hook: this tool documents it on ` +
           `"command" hooks only, so it is not imported.`,
+      );
+    }
+  }
+  for (const { tool, events } of typeApplicable) {
+    if (
+      events !== undefined &&
+      !isEventApplicable({ events, eventName }) &&
+      h[tool] !== undefined &&
+      // A `false` there is the tool's own default, matching the emit side.
+      h[tool] !== false
+    ) {
+      warn?.(
+        `Dropping "${tool}" from an imported "${hookType}" hook on "${eventName}": this tool honours ` +
+          `it on ${describeEvents(events)} only, so it is not imported.`,
       );
     }
   }
@@ -892,14 +1006,14 @@ function isKeywordFieldApplicable({
   if (hookTypes !== undefined && !hookTypes.has(hookType)) {
     warn?.(
       `Dropping "${field}" from a "${hookType}" hook on "${eventName}": this tool documents ` +
-        `"${tool}" on ${[...hookTypes].map((type) => `"${type}"`).join(", ")} hooks only, so it is not ${direction}.`,
+        `"${tool}" on ${describeEvents(hookTypes)} hooks only, so it is not ${direction}.`,
     );
     return false;
   }
   if (events !== undefined && !events.has(eventName)) {
     warn?.(
       `Dropping "${field}" from a "${hookType}" hook on "${eventName}": this tool honours ` +
-        `"${tool}" on ${[...events].map((event) => `"${event}"`).join(", ")} only, so it is not ${direction}.`,
+        `"${tool}" on ${describeEvents(events)} only, so it is not ${direction}.`,
     );
     return false;
   }
@@ -1371,10 +1485,6 @@ function isStringRecord(value: unknown): value is Record<string, string> {
   return Object.values(value).every((v) => typeof v === "string");
 }
 
-function isStringArray(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every((v) => typeof v === "string");
-}
-
 /** Compare object values without letting key order decide the answer. */
 function stableJson(value: Record<string, unknown> | string): string {
   if (typeof value === "string") {
@@ -1530,6 +1640,7 @@ function importAllPassthroughFields({
     ...importPassthroughFields<boolean>({
       h,
       hookType,
+      eventName,
       fields: converterConfig.booleanPassthroughFields ?? [],
       isValid: isBooleanValue,
       warn,
@@ -1544,6 +1655,7 @@ function importAllPassthroughFields({
     ...importPassthroughFields<number>({
       h,
       hookType,
+      eventName,
       fields: converterConfig.numberPassthroughFields ?? [],
       // Stricter than the emit side: a value the canonical schema narrows
       // further (an integer, a non-negative one) must not be imported only to
@@ -1555,6 +1667,7 @@ function importAllPassthroughFields({
     ...importPassthroughFields<string>({
       h,
       hookType,
+      eventName,
       fields: converterConfig.stringPassthroughFields ?? [],
       // Stricter than the emit side: a hand-written settings file can hold a
       // string the canonical field rejects (an off-enum `shell`, a control
@@ -1566,6 +1679,7 @@ function importAllPassthroughFields({
     ...importPassthroughFields<string[]>({
       h,
       hookType,
+      eventName,
       fields: converterConfig.arrayPassthroughFields ?? [],
       // Stricter than the emit side: control characters cannot ride from an
       // existing tool config into a canonical field guarded by `safeString`.
@@ -1576,6 +1690,7 @@ function importAllPassthroughFields({
     ...importPassthroughFields<Record<string, string>>({
       h,
       hookType,
+      eventName,
       fields: converterConfig.recordPassthroughFields ?? [],
       isValid: isEmittableRecord,
       describeInvalid: describeInvalidRecord,
@@ -1584,6 +1699,7 @@ function importAllPassthroughFields({
     ...importPassthroughFields<Record<string, unknown>>({
       h,
       hookType,
+      eventName,
       fields: converterConfig.objectPassthroughFields ?? [],
       // Stricter than the emit side: the canonical field declares the keys the
       // object must carry, and a hand-written tool config need not.

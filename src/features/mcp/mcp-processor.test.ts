@@ -1020,6 +1020,29 @@ describe("McpProcessor", () => {
       expect(rulesyncMcp.stripMcpServerFields).toHaveBeenCalledWith([]);
     });
 
+    it("should pass the feature options to the tool class", async () => {
+      const rulesyncMcp = new RulesyncMcp({
+        outputRoot: testDir,
+        relativeDirPath: RULESYNC_RELATIVE_DIR_PATH,
+        relativeFilePath: ".mcp.json",
+        fileContent: JSON.stringify({ mcpServers: {} }),
+      });
+      vi.mocked(OpencodeMcp.fromRulesyncMcp).mockResolvedValue({} as any);
+
+      const processor = new McpProcessor({
+        logger: createMockLogger(),
+        outputRoot: testDir,
+        toolTarget: "opencode",
+        featureOptions: { configShape: "v2" },
+      });
+
+      await processor.convertRulesyncFilesToToolFiles([rulesyncMcp]);
+
+      expect(OpencodeMcp.fromRulesyncMcp).toHaveBeenCalledWith(
+        expect.objectContaining({ featureOptions: { configShape: "v2" } }),
+      );
+    });
+
     it("should not strip enabledTools and disabledTools for kilo", async () => {
       // Kilo's `tools` map is the same surface OpenCode's is, and the Kilo
       // adapter has always imported it; stripping the fields left it unable to
@@ -1197,27 +1220,34 @@ describe("McpProcessor", () => {
       expect(logger.warn).not.toHaveBeenCalled();
     });
 
-    it("should preserve disabledTools but strip enabledTools for Factory Droid", async () => {
-      // Droid documents a per-server `disabledTools` exclusion list and no
-      // allowlist, so only `enabledTools` may be stripped.
+    it("should not strip enabledTools and disabledTools for Factory Droid", async () => {
+      // Droid documents both a per-server `enabledTools` allowlist and a
+      // `disabledTools` exclusion list (https://docs.factory.com/harness/mcp).
       const rulesyncMcp = new RulesyncMcp({
         outputRoot: testDir,
         relativeDirPath: RULESYNC_RELATIVE_DIR_PATH,
         relativeFilePath: ".mcp.json",
         fileContent: JSON.stringify({ mcpServers: {} }),
       });
+      vi.mocked(rulesyncMcp.getJson).mockReturnValue({
+        mcpServers: {
+          filtered: { command: "server", enabledTools: ["read"], disabledTools: ["write"] },
+        },
+      } as any);
 
       vi.spyOn(FactorydroidMcp, "fromRulesyncMcp").mockResolvedValue({} as FactorydroidMcp);
 
+      const logger = createMockLogger();
       const processor = new McpProcessor({
-        logger: createMockLogger(),
+        logger,
         outputRoot: testDir,
         toolTarget: "factorydroid",
       });
 
       await processor.convertRulesyncFilesToToolFiles([rulesyncMcp]);
 
-      expect(rulesyncMcp.stripMcpServerFields).toHaveBeenCalledWith(["enabledTools"]);
+      expect(rulesyncMcp.stripMcpServerFields).toHaveBeenCalledWith([]);
+      expect(logger.warn).not.toHaveBeenCalled();
     });
   });
 

@@ -186,22 +186,53 @@ const CopilotPermissionsOverrideSchema = z.looseObject({
 export type CopilotPermissionsOverride = z.infer<typeof CopilotPermissionsOverrideSchema>;
 
 /**
+ * The permission mode the GitHub Copilot CLI starts new interactive sessions
+ * in (`defaultPermissionMode` of `~/.copilot/settings.json`): `manual` prompts
+ * for every request not already allowed, `assisted` lets a model review
+ * eligible requests (Assisted Permissions, non-experimental since v1.0.104),
+ * and `allow-all` is equivalent to `--allow-all`. These are the CLI's own
+ * values and differ from the VS Code `copilot` target's
+ * {@link COPILOT_DEFAULT_PERMISSION_MODES}.
+ *
+ * @see https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference
+ */
+export const COPILOTCLI_DEFAULT_PERMISSION_MODES = ["manual", "assisted", "allow-all"] as const;
+export type CopilotcliDefaultPermissionMode = (typeof COPILOTCLI_DEFAULT_PERMISSION_MODES)[number];
+
+/**
+ * Tool-scoped override block for the GitHub Copilot CLI.
+ * `defaultPermissionMode` writes the user-scope `defaultPermissionMode` key of
+ * `~/.copilot/settings.json`; it has no canonical category, and the repository
+ * settings file does not accept it.
+ */
+const CopilotcliPermissionsOverrideSchema = z.looseObject({
+  permission: z.optional(ToolScopedPermissionSchema),
+  defaultPermissionMode: z.optional(z.enum(COPILOTCLI_DEFAULT_PERMISSION_MODES)),
+});
+export type CopilotcliPermissionsOverride = z.infer<typeof CopilotcliPermissionsOverrideSchema>;
+
+/**
  * oh-my-pi's `tools.approvalMode` values: the tool tiers it auto-approves
- * before prompting. `always-ask` auto-approves only read-only tools, `write`
- * also workspace writes, and `yolo` (oh-my-pi's default) every tier.
+ * before prompting. `always-ask` auto-approves only read-only tools,
+ * `always-ask-cached` (Ask and remember) also prompts before file reads and
+ * lets a prompt remember the granted file or folder, `write` also
+ * auto-approves workspace writes, and `yolo` (oh-my-pi's default) every tier.
  *
  * @see https://github.com/can1357/oh-my-pi/blob/main/docs/approval-mode.md
  */
-export const OMP_APPROVAL_MODES = ["always-ask", "write", "yolo"] as const;
+export const OMP_APPROVAL_MODES = ["always-ask", "always-ask-cached", "write", "yolo"] as const;
 export type OmpApprovalMode = (typeof OMP_APPROVAL_MODES)[number];
 
 /**
  * Tool-scoped override block for oh-my-pi (`omp`). `approvalMode` writes the
- * `tools.approvalMode` key of `config.yml`, which has no canonical category.
+ * `tools.approvalMode` key of `config.yml`, and `restrictedFolders` the
+ * `tools.restrictedFolders` list (folders where every action prompts in every
+ * approval mode, `yolo` included); neither has a canonical category.
  */
 const OmpPermissionsOverrideSchema = z.looseObject({
   permission: z.optional(ToolScopedPermissionSchema),
   approvalMode: z.optional(z.enum(OMP_APPROVAL_MODES)),
+  restrictedFolders: z.optional(z.array(z.string())),
 });
 export type OmpPermissionsOverride = z.infer<typeof OmpPermissionsOverrideSchema>;
 
@@ -210,10 +241,13 @@ const KimiCodePermissionsOverrideSchema = z.looseObject({
   defaultPermissionMode: z.optional(z.enum(["manual", "yolo", "auto"])),
   /**
    * Kimi's `[permission] dangerous_command_guard` switch (Kimi Code 0.40.0,
-   * default `true`). `false` turns off the built-in dangerous-command policy
-   * (no confirmation for `rm -rf`, `shutdown` and the like).
+   * default `true`). Since Kimi Code 2.3.0, `false` turns off every built-in
+   * guard confirmation policy: dangerous commands (`rm -rf`, `shutdown` and the
+   * like), sensitive-file access (`.env`, `id_rsa`, ...) and git control-path
+   * access. Before 2.3.0 it only covered dangerous commands.
    *
    * @see https://moonshotai.github.io/kimi-code/en/configuration/config-files.html#permission
+   * @see https://github.com/MoonshotAI/kimi-code/pull/4250
    */
   dangerousCommandGuard: z.optional(z.boolean()),
   rules: z.optional(
@@ -614,6 +648,8 @@ export type TabninePermissionsOverride = z.infer<typeof TabninePermissionsOverri
  * { "allowDynamicBash": true, "rawAllow": ["Bash=pnpm test"] }
  * @example
  * { "mode": "deny" }
+ * @example
+ * { "tools": { "disabled": ["web_fetch"] }, "askOnExternalOrigin": true }
  */
 const ReasonixPermissionsOverrideSchema = z.looseObject({
   permission: z.optional(ToolScopedPermissionSchema),
@@ -649,6 +685,23 @@ const ReasonixPermissionsOverrideSchema = z.looseObject({
   // is written only by `--global` generate.
   // @see https://github.com/esengine/DeepSeek-Reasonix/blob/main-v2/docs/SPEC.md
   mode: z.optional(z.enum(["ask", "allow", "deny"])),
+  // `[permissions] ask_on_external_origin` (v2.47.0): makes Auto and YOLO ask
+  // before a call that repeats text a web page or tool result gave the task.
+  // Off by default and user config only (`narrowPermissions` in
+  // `project_scope.go`), so like `mode` it is written only by `--global`
+  // generate.
+  // @see https://github.com/esengine/DeepSeek-Reasonix/blob/studio-v2.47.1/docs/GUIDE.md
+  askOnExternalOrigin: z.optional(z.boolean()),
+  // `[tools] disabled` (v2.45.0): built-in, framework and MCP tools removed
+  // from every request by name. A project file can only add to the user's
+  // list, so the key only ever narrows. Only `disabled` is written; the rest
+  // of the `[tools]` table is left as the file has it.
+  // @see https://github.com/esengine/DeepSeek-Reasonix/blob/studio-v2.47.1/internal/contract/config/config.go
+  tools: z.optional(
+    z.strictObject({
+      disabled: z.optional(z.array(z.string())),
+    }),
+  ),
 });
 export type ReasonixPermissionsOverride = z.infer<typeof ReasonixPermissionsOverrideSchema>;
 
@@ -724,6 +777,58 @@ const QoderPermissionsOverrideSchema = z.looseObject({
   agentsMdExcludes: z.optional(z.array(z.string())),
 });
 export type QoderPermissionsOverride = z.infer<typeof QoderPermissionsOverrideSchema>;
+
+/**
+ * Tool-scoped override block for CodeBuddy Code. The shared `permission` block
+ * continues to drive `permissions.allow`/`ask`/`deny` of
+ * `.codebuddy/settings.json` (project) / `~/.codebuddy/settings.json` (global).
+ *
+ * The other documented settings with no canonical category are authored here
+ * and merged into the same file, key by key, over what the file already
+ * holds:
+ *
+ * - `autoReview` (`policy` replaces the built-in security policy of the `auto`
+ *   permission mode, `extraPolicy` is appended to it) and the legacy
+ *   `autoMode` rules (`environment` / `allow` / `soft_deny` / `hard_deny`).
+ *   CodeBuddy reads both from the user and project-local settings only, never
+ *   from the shared project file, so they are written by `--global` generate
+ *   alone.
+ * - `memory.parentDiscovery`: whether project instruction files
+ *   (`CODEBUDDY.md` / `AGENTS.md`) are also discovered in parent directories.
+ *
+ * Only the keys listed here are written; any other key of these groups is
+ * skipped with a warning. Removing a key from the override leaves the
+ * previously written value in place.
+ *
+ * @see https://www.codebuddy.ai/docs/cli/settings
+ * @see https://www.codebuddy.ai/docs/cli/memory
+ * @example
+ * { "autoReview": { "extraPolicy": "Allow dev namespace releases" },
+ *   "memory": { "parentDiscovery": false } }
+ */
+const CodebuddyPermissionsOverrideSchema = z.looseObject({
+  permission: z.optional(ToolScopedPermissionSchema),
+  autoReview: z.optional(
+    z.looseObject({
+      policy: z.optional(z.string()),
+      extraPolicy: z.optional(z.string()),
+    }),
+  ),
+  autoMode: z.optional(
+    z.looseObject({
+      environment: z.optional(z.array(z.string())),
+      allow: z.optional(z.array(z.string())),
+      soft_deny: z.optional(z.array(z.string())),
+      hard_deny: z.optional(z.array(z.string())),
+    }),
+  ),
+  memory: z.optional(
+    z.looseObject({
+      parentDiscovery: z.optional(z.boolean()),
+    }),
+  ),
+});
+export type CodebuddyPermissionsOverride = z.infer<typeof CodebuddyPermissionsOverrideSchema>;
 
 /**
  * One native Factory Droid permission rule. `match.prefix` positions are either
@@ -1171,9 +1276,12 @@ export const ANTIGRAVITY_CLI_ARTIFACT_REVIEW_POLICIES = [
 /**
  * The baseline execution modes the CLI persists as `agentMode`. Shared with the
  * import filter for the same reason as {@link ANTIGRAVITY_CLI_TOOL_PERMISSIONS}.
+ * `auto` (Preview) requires the terminal sandbox (`enableTerminalSandbox`), is
+ * not offered to business or enterprise accounts, and falls back to `default`
+ * when unavailable.
  * @see https://antigravity.google/docs/cli/modes
  */
-export const ANTIGRAVITY_CLI_AGENT_MODES = ["default", "accept-edits", "plan"] as const;
+export const ANTIGRAVITY_CLI_AGENT_MODES = ["default", "accept-edits", "plan", "auto"] as const;
 
 /**
  * Tool-scoped override block for the Google Antigravity CLI. Antigravity's CLI
@@ -1186,8 +1294,8 @@ export const ANTIGRAVITY_CLI_AGENT_MODES = ["default", "accept-edits", "plan"] a
  * (default) / `agent-decides` / `always-proceed`) and `allowNonWorkspaceAccess`
  * (a boolean, off by default, letting the agent read or write files outside the
  * active workspace roots), and `agentMode` (the baseline execution mode a session
- * starts in — `default` / `accept-edits` / `plan`). Antigravity applies the allow/deny
- * lists as per-rule exceptions to the preset at runtime, so rulesync only
+ * starts in — `default` / `accept-edits` / `plan` / `auto`). Antigravity applies
+ * the allow/deny lists as per-rule exceptions to the preset at runtime, so rulesync only
  * authors these keys verbatim — no precedence modeling is needed on our side.
  * Fields placed here are merged onto the top level of
  * `~/.gemini/antigravity-cli/settings.json` (global-only) and emitted only for
@@ -1378,7 +1486,7 @@ export const CODEX_EXTENDABLE_BASELINE_PROFILES = [":read-only", ":workspace"] a
  * `[permissions.rulesync]` profile entirely (there is no sandbox for
  * filesystem/network rules to refine in that mode).
  */
-export const CODEX_BASE_PERMISSION_PROFILES = [
+const CODEX_BASE_PERMISSION_PROFILES = [
   ...CODEX_EXTENDABLE_BASELINE_PROFILES,
   ":danger-full-access",
 ] as const;
@@ -1624,6 +1732,7 @@ export type DevinPermissionsOverride = z.infer<typeof DevinPermissionsOverrideSc
 export const PermissionsConfigSchema = z.looseObject({
   permission: z.record(PermissionCategorySchema, PermissionRulesSchema),
   opencode: z.optional(OpencodePermissionsOverrideSchema),
+  opencodev1: z.optional(OpencodePermissionsOverrideSchema),
   hermes: z.optional(HermesPermissionsOverrideSchema),
   cline: z.optional(ClinePermissionsOverrideSchema),
   kilo: z.optional(KiloPermissionsOverrideSchema),
@@ -1652,15 +1761,15 @@ export const PermissionsConfigSchema = z.looseObject({
   zed: z.optional(ZedPermissionsOverrideSchema),
   devin: z.optional(DevinPermissionsOverrideSchema),
   qoder: z.optional(QoderPermissionsOverrideSchema),
+  copilotcli: z.optional(CopilotcliPermissionsOverrideSchema),
   // Tools without tool-specific override keys still accept the canonical
   // tool-scoped `permission` block (see ToolScopedPermissionSchema).
   "antigravity-ide": z.optional(CanonicalPermissionsOverrideSchema),
   continue: z.optional(CanonicalPermissionsOverrideSchema),
   copilot: z.optional(CopilotPermissionsOverrideSchema),
-  codebuddy: z.optional(CanonicalPermissionsOverrideSchema),
+  codebuddy: z.optional(CodebuddyPermissionsOverrideSchema),
   commandcode: z.optional(CanonicalPermissionsOverrideSchema),
   lettacode: z.optional(CanonicalPermissionsOverrideSchema),
-  copilotcli: z.optional(CanonicalPermissionsOverrideSchema),
   crush: z.optional(CanonicalPermissionsOverrideSchema),
   goose: z.optional(CanonicalPermissionsOverrideSchema),
   omp: z.optional(OmpPermissionsOverrideSchema),

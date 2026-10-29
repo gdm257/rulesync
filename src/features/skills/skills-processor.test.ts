@@ -21,6 +21,7 @@ import {
 import { AgentsSkillsSkill } from "./agentsskills-skill.js";
 import { ClaudecodeSkill } from "./claudecode-skill.js";
 import { JunieSkill } from "./junie-skill.js";
+import { QwencodeSkill } from "./qwencode-skill.js";
 import { RovodevSkill } from "./rovodev-skill.js";
 import { RulesyncSkill } from "./rulesync-skill.js";
 import {
@@ -124,6 +125,122 @@ describe("SkillsProcessor", () => {
       });
 
       expect((processor as any).global).toBe(false);
+    });
+  });
+
+  describe("Amp global skill discovery", () => {
+    it("skips malformed Amp-only global skills and imports the valid skills", async () => {
+      const home = await setupTestDirectory({ home: true });
+      try {
+        const base = join(".config", "amp", "skills");
+        await writeSkill({ testDir: home.testDir, base, dirName: "valid", body: "Valid skill" });
+        const badDir = join(home.testDir, base, "bad");
+        await ensureDir(badDir);
+        await writeFileContent(
+          join(badDir, "SKILL.md"),
+          "---\nname: bad\n---\nMissing description",
+        );
+        const logger = createMockLogger();
+        const processor = new SkillsProcessor({
+          logger,
+          outputRoot: home.testDir,
+          toolTarget: "amp",
+          global: true,
+        });
+
+        const skills = await processor.loadToolDirs();
+        expect(skills.map((skill) => skill.getDirName())).toEqual(["valid"]);
+        // Match the path by its segments, not `join(base, "bad")`: the quoted
+        // path may carry escaped or POSIX separators depending on the platform.
+        expect(logger.warn).toHaveBeenCalledWith(
+          expect.stringMatching(/^Skipping ".*amp[\\/]+skills[\\/]+bad": /),
+        );
+        expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("Invalid frontmatter"));
+        expect(await processor.loadToolDirsToDelete()).toEqual([]);
+      } finally {
+        await home.cleanup();
+      }
+    });
+
+    it("imports the Amp-only root after the shared roots without managing it for deletion", async () => {
+      const home = await setupTestDirectory({ home: true });
+      try {
+        const roots = [
+          join(".config", "agents", "skills"),
+          join(".agents", "skills"),
+          join(".config", "amp", "skills"),
+        ];
+        for (const [index, base] of roots.entries()) {
+          await writeSkill({ testDir: home.testDir, base, dirName: `skill-${index}`, body: base });
+          await writeSkill({ testDir: home.testDir, base, dirName: "shared", body: base });
+        }
+        const processor = new SkillsProcessor({
+          logger: createMockLogger(),
+          outputRoot: home.testDir,
+          toolTarget: "amp",
+          global: true,
+        });
+
+        const skills = await processor.loadToolDirs();
+        expect(skills.map((skill) => skill.getDirName())).toEqual([
+          "shared",
+          "skill-0",
+          "skill-1",
+          "skill-2",
+        ]);
+        expect(skills.find((skill) => skill.getDirName() === "shared")?.getRelativeDirPath()).toBe(
+          roots[0],
+        );
+        expect(skills.find((skill) => skill.getDirName() === "skill-2")?.getMainFile()?.body).toBe(
+          roots[2],
+        );
+        const deletionCandidates = await processor.loadToolDirsToDelete();
+        expect(deletionCandidates).toHaveLength(2);
+        expect(deletionCandidates.every((skill) => skill.getRelativeDirPath() === roots[0])).toBe(
+          true,
+        );
+      } finally {
+        await home.cleanup();
+      }
+    });
+
+    it("imports Amp-only skills when the shared global roots are absent", async () => {
+      const home = await setupTestDirectory({ home: true });
+      try {
+        await writeSkill({
+          testDir: home.testDir,
+          base: join(".config", "amp", "skills"),
+          dirName: "native-only",
+          body: "Native skill",
+        });
+        const processor = new SkillsProcessor({
+          logger: createMockLogger(),
+          outputRoot: home.testDir,
+          toolTarget: "amp",
+          global: true,
+        });
+        const skills = await processor.loadToolDirs();
+        expect(skills.map((skill) => skill.getDirName())).toEqual(["native-only"]);
+        expect(skills[0]?.getMainFile()?.body).toBe("Native skill");
+        expect(await processor.loadToolDirsToDelete()).toEqual([]);
+      } finally {
+        await home.cleanup();
+      }
+    });
+
+    it("does not scan the Amp-only global root in project mode", async () => {
+      await writeSkill({
+        testDir,
+        base: join(".config", "amp", "skills"),
+        dirName: "global-only",
+        body: "Global",
+      });
+      const processor = new SkillsProcessor({
+        logger: createMockLogger(),
+        outputRoot: testDir,
+        toolTarget: "amp",
+      });
+      expect(await processor.loadToolDirs()).toEqual([]);
     });
   });
 
@@ -1086,6 +1203,47 @@ Skill body`,
         ]),
       );
       expect(byName.get("dup-skill")).toEqual([join(".junie", "skills"), "from-junie"]);
+      expect(byName.get("shared-only")).toEqual([join(".agents", "skills"), "from-agents"]);
+    });
+
+    it("should prefer .qwen/skills over the import-only .agents/skills for the same skill name", async () => {
+      // qwencode declares `.agents/skills` under `importOnlySkillRoots`. Qwen
+      // Code documents that the `.qwen/skills/` copy wins a name clash, and the
+      // shared tree only fills in names the Qwen-specific root does not cover.
+      const processor = new SkillsProcessor({
+        logger: createMockLogger(),
+        outputRoot: testDir,
+        toolTarget: "qwencode",
+      });
+      await writeSkill({
+        testDir,
+        base: join(".qwen", "skills"),
+        dirName: "dup-skill",
+        body: "from-qwen",
+      });
+      await writeSkill({
+        testDir,
+        base: join(".agents", "skills"),
+        dirName: "dup-skill",
+        body: "from-agents",
+      });
+      await writeSkill({
+        testDir,
+        base: join(".agents", "skills"),
+        dirName: "shared-only",
+        body: "from-agents",
+      });
+
+      const toolDirs = await processor.loadToolDirs();
+
+      expect(toolDirs).toHaveLength(2);
+      const byName = new Map(
+        toolDirs.map((toolDir) => [
+          toolDir.getDirName(),
+          [(toolDir as QwencodeSkill).getRelativeDirPath(), (toolDir as QwencodeSkill).getBody()],
+        ]),
+      );
+      expect(byName.get("dup-skill")).toEqual([join(".qwen", "skills"), "from-qwen"]);
       expect(byName.get("shared-only")).toEqual([join(".agents", "skills"), "from-agents"]);
     });
 
@@ -2340,130 +2498,6 @@ Test skill content`;
       },
     );
 
-    it.skipIf(process.platform === "win32")(
-      "should write and sweep an escaped skills root when allowSymlinkEscape is on",
-      async () => {
-        // A skills root that is a link out of the output root. With the switch
-        // on, the whole directory unit is written through the link and stale
-        // entries are swept at the real landing point; the link itself is never
-        // deleted.
-        const logger = createMockLogger();
-        const root = join(testDir, "root");
-        const processor = new SkillsProcessor({
-          logger,
-          outputRoot: root,
-          toolTarget: "claudecode",
-          allowSymlinkEscape: true,
-        });
-        const linkedSkillsDir = join(testDir, "outside-skills");
-        await writeFileContent(
-          join(linkedSkillsDir, "stale-skill", "SKILL.md"),
-          "---\nname: stale-skill\ndescription: Stale\n---\nStale",
-        );
-        await writeFileContent(join(linkedSkillsDir, "stale-skill", "stale-note.md"), "stale");
-        await ensureDir(join(root, ".claude"));
-        await symlink(linkedSkillsDir, join(root, ".claude", "skills"));
-
-        const rulesyncSkill = new RulesyncSkill({
-          outputRoot: root,
-          relativeDirPath: RULESYNC_SKILLS_RELATIVE_DIR_PATH,
-          dirName: "live-skill",
-          frontmatter: { name: "live-skill", description: "Live" },
-          body: "Live body",
-          otherFiles: [
-            { relativeFilePathToDirPath: "reference.md", fileBuffer: Buffer.from("live ref\n") },
-          ],
-          validate: false,
-        });
-        const toolDirs = await processor.convertRulesyncDirsToToolDirs([rulesyncSkill]);
-        const writeResult = await processor.writeAiDirs(toolDirs);
-        expect(writeResult.count).toBe(1);
-
-        const landingDir = join(linkedSkillsDir, "live-skill");
-        expect(await fileExists(join(landingDir, "SKILL.md"))).toBe(true);
-
-        const dirsToDelete = await processor.loadToolDirsToDelete();
-        expect(dirsToDelete.map((d) => d.getDirName()).toSorted()).toEqual([
-          "live-skill",
-          "stale-skill",
-        ]);
-
-        const removedCount = await processor.removeOrphanAiDirs(dirsToDelete, toolDirs);
-        expect(removedCount).toBe(1);
-
-        expect(await directoryExists(join(linkedSkillsDir, "stale-skill"))).toBe(false);
-        expect(await fileExists(join(landingDir, "SKILL.md"))).toBe(true);
-        expect(await directoryExists(join(root, ".claude", "skills"))).toBe(true);
-      },
-    );
-
-    it.skipIf(process.platform === "win32")(
-      "should hold the whole escaped skills root when allowSymlinkEscape is off",
-      async () => {
-        const logger = createMockLogger();
-        const root = join(testDir, "root");
-        const processor = new SkillsProcessor({
-          logger,
-          outputRoot: root,
-          toolTarget: "claudecode",
-        });
-        const linkedSkillsDir = join(testDir, "outside-skills");
-        await writeFileContent(
-          join(linkedSkillsDir, "stale-skill", "SKILL.md"),
-          "---\nname: stale-skill\ndescription: Stale\n---\nStale",
-        );
-        await ensureDir(join(root, ".claude"));
-        await symlink(linkedSkillsDir, join(root, ".claude", "skills"));
-
-        const rulesyncSkill = new RulesyncSkill({
-          outputRoot: root,
-          relativeDirPath: RULESYNC_SKILLS_RELATIVE_DIR_PATH,
-          dirName: "live-skill",
-          frontmatter: { name: "live-skill", description: "Live" },
-          body: "Live body",
-          validate: false,
-        });
-        const toolDirs = await processor.convertRulesyncDirsToToolDirs([rulesyncSkill]);
-        const writeResult = await processor.writeAiDirs(toolDirs);
-        expect(writeResult.count).toBe(0);
-        expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("resolves outside"));
-
-        expect(await processor.loadToolDirsToDelete()).toEqual([]);
-        expect(logger.warn).toHaveBeenCalledWith(
-          expect.stringContaining("Skipping the orphan sweep"),
-        );
-
-        expect(await directoryExists(join(linkedSkillsDir, "stale-skill"))).toBe(true);
-      },
-    );
-
-    it.skipIf(process.platform === "win32")(
-      "should sweep a skills root that is a symbolic link when the run allows the escape",
-      async () => {
-        // The writes already went through the link, so a run that allows the
-        // escape sweeps its landing too.
-        const logger = createMockLogger();
-        const processor = new SkillsProcessor({
-          logger,
-          outputRoot: testDir,
-          toolTarget: "claudecode",
-          allowSymlinkEscape: true,
-        });
-        const linkedSkillsDir = join(testDir, "dotfiles", "claude-skills");
-        await writeFileContent(
-          join(linkedSkillsDir, "stale", "SKILL.md"),
-          "---\nname: stale\ndescription: Test skill\n---\nContent",
-        );
-        await ensureDir(join(testDir, ".claude"));
-        await symlink(linkedSkillsDir, join(testDir, ".claude", "skills"));
-
-        const dirsToDelete = await processor.loadToolDirsToDelete();
-
-        expect(dirsToDelete.map((dir) => dir.getDirName())).toEqual(["stale"]);
-        expect(logger.warn).not.toHaveBeenCalled();
-      },
-    );
-
     it("should sweep gitlabduo's .agents/skills but never its import-only skills/ root", async () => {
       // GitLab Duo also reads the repository-root `skills/`, which routinely
       // holds hand-authored skills rulesync never generated, so only the
@@ -2847,6 +2881,27 @@ Content that would fail parsing`;
       expect(dirsToDelete.map((d) => d.getRelativeDirPath())).toEqual([join(".warp", "skills")]);
       expect(dirsToDelete.map((d) => d.getDirName())).toEqual(["own-skill"]);
     });
+    it("should never list the import-only .agents/skills root for qwencode deletion", async () => {
+      // Like warp, qwencode reads the shared `.agents/skills/` tree (and
+      // `~/.agents/skills/` in global mode) but `--delete` must only ever prune
+      // `.qwen/skills/`.
+      const processor = new SkillsProcessor({
+        logger: createMockLogger(),
+        outputRoot: testDir,
+        toolTarget: "qwencode",
+      });
+      const qwenDir = join(testDir, ".qwen", "skills", "own-skill");
+      const sharedDir = join(testDir, ".agents", "skills", "foreign-skill");
+      await ensureDir(qwenDir);
+      await ensureDir(sharedDir);
+      await writeFileContent(join(qwenDir, "SKILL.md"), "x");
+      await writeFileContent(join(sharedDir, "SKILL.md"), "y");
+
+      const dirsToDelete = await processor.loadToolDirsToDelete();
+
+      expect(dirsToDelete.map((d) => d.getRelativeDirPath())).toEqual([join(".qwen", "skills")]);
+      expect(dirsToDelete.map((d) => d.getDirName())).toEqual(["own-skill"]);
+    });
   });
 
   describe("getToolTargets", () => {
@@ -2896,6 +2951,7 @@ Content that would fail parsing`;
           "mimocode",
           "omp",
           "opencode",
+          "opencodev1",
           "pi",
           "pool",
           "qoder",
@@ -2969,6 +3025,7 @@ Content that would fail parsing`;
           "mimocode",
           "omp",
           "opencode",
+          "opencodev1",
           "pi",
           "pool",
           "qoder",
@@ -3041,6 +3098,7 @@ Content that would fail parsing`;
           "mimocode",
           "omp",
           "opencode",
+          "opencodev1",
           "pi",
           "pool",
           "qoder",
@@ -3120,6 +3178,7 @@ Content that would fail parsing`;
         "musecode",
         "omp",
         "opencode",
+        "opencodev1",
         "pi",
         "pool",
         "qoder",
@@ -3185,6 +3244,7 @@ Content that would fail parsing`;
         "musecode",
         "omp",
         "opencode",
+        "opencodev1",
         "pi",
         "pool",
         "qoder",

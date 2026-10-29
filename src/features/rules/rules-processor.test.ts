@@ -24,8 +24,9 @@ import { JunieRule } from "./junie-rule.js";
 import { OpenCodeRule } from "./opencode-rule.js";
 import { PiRule } from "./pi-rule.js";
 import { RovodevRule } from "./rovodev-rule.js";
-import { RulesProcessor, type RulesProcessorToolTarget } from "./rules-processor.js";
+import { RulesProcessor } from "./rules-processor.js";
 import { RulesyncRule } from "./rulesync-rule.js";
+import { type RulesProcessorToolTarget } from "./tool-rule-factories.js";
 import { WarpRule } from "./warp-rule.js";
 
 const logger = createMockLogger();
@@ -419,9 +420,9 @@ describe("RulesProcessor", () => {
       expect(rootRule?.getFileContent()).not.toContain("Personal overrides");
     });
 
-    // `buildLocalRootFile` dispatches on the rule class and returns `null` for
-    // any class it has no branch for, which drops the file silently. That is how
-    // `zoocode` (fixed by `isClassOrSubclassOf`) and later `codebuddy` ended up
+    // `buildLocalRootFile` delegates to the rule class's static
+    // `buildLocalRootFile` hook and returns `null` for a class without one, which
+    // drops the file silently. That is how `zoocode` and later `codebuddy` ended up
     // declaring `separate-local-file` while emitting nothing. Declaring the mode
     // is the visible half; this asserts the invisible half actually happens.
     it.each(
@@ -2352,6 +2353,7 @@ describe("RulesProcessor", () => {
         "junie",
         "kiro",
         "opencode",
+        "opencodev1",
         "qwencode",
         "roo",
         "zoocode",
@@ -2663,6 +2665,7 @@ Content that would fail parsing`;
         "mimocode",
         "omp",
         "opencode",
+        "opencodev1",
         "openclaw",
         "pi",
         "pool",
@@ -2730,6 +2733,7 @@ Content that would fail parsing`;
       expect(globalTargets).toContain("gitlabduo");
       expect(globalTargets).toContain("mimocode");
       expect(globalTargets).toContain("opencode");
+      expect(globalTargets).toContain("opencodev1");
       expect(globalTargets).toContain("pi");
       expect(globalTargets).toContain("roo");
       expect(globalTargets).toContain("rovodev");
@@ -2749,7 +2753,7 @@ Content that would fail parsing`;
       expect(globalTargets).toContain("openclaw");
       expect(globalTargets).toContain("qoder");
       expect(globalTargets).toContain("xum");
-      expect(globalTargets.length).toBe(50);
+      expect(globalTargets.length).toBe(51);
 
       // These targets should NOT be in global mode
       expect(globalTargets).not.toContain("cursor");

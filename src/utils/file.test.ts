@@ -3,28 +3,24 @@ import { join, relative, resolve } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import {
-  RULESYNC_RELATIVE_DIR_PATH,
-  RULESYNC_RULES_RELATIVE_DIR_PATH,
-} from "../constants/rulesync-paths.js";
+import { RULESYNC_RELATIVE_DIR_PATH } from "../constants/rulesync-paths.js";
 import { setupTestDirectory } from "../test-utils/test-directories.js";
 import {
   addTrailingNewline,
   applyFileMode,
   assertDirectoryIfExists,
+  assertNoSymlinkBelowRoot,
   assertTreeContainsNoSymlinks,
+  assertPathResolvesInsideRoot,
   assertWritablePathInsideRoot,
   checkPathTraversal,
-  createPathResolver,
   directoryExists,
   directoryExistsStrict,
   ensureDir,
   fileExists,
   fileExistsStrict,
   filterOutPathsInGitIgnoredDirectories,
-  findFiles,
   findFilesByGlobs,
-  findRuleFiles,
   getFileSizeAndExecutableBit,
   getHomeDirectory,
   isFileNotFoundError,
@@ -34,10 +30,10 @@ import {
   listFileNames,
   listFilePathsRecursively,
   listSubdirectoryNames,
+  PathOutsideRootError,
   posixRelativePathEscapesRoot,
   readFileBufferOrNull,
   readFileContent,
-  readJsonFile,
   relativeWriteLanding,
   removeDirectory,
   removeFile,
@@ -49,12 +45,12 @@ import {
   restoreMissingExecutableBit,
   runWithDirectoryRollback,
   sharedTrailingSegments,
+  SymlinkRefusedError,
   toKebabCaseFilename,
   toPosixPath,
   validateOutputRoot,
   writeFileBuffer,
   writeFileContent,
-  writeJsonFile,
 } from "./file.js";
 
 describe("file utilities", () => {
@@ -158,6 +154,189 @@ describe("file utilities", () => {
   });
 
   describe.skipIf(process.platform === "win32")("safe writable paths", () => {
+    describe("assertNoSymlinkBelowRoot", () => {
+      it("should accept a path that does not exist yet", async () => {
+        await expect(
+          assertNoSymlinkBelowRoot({
+            rootPath: testDir,
+            targetPath: join(testDir, "a", "b", "c.md"),
+          }),
+        ).resolves.toBeUndefined();
+      });
+
+      it("should accept an existing regular file", async () => {
+        await writeFileContent(join(testDir, "a", "b.md"), "x");
+        await expect(
+          assertNoSymlinkBelowRoot({ rootPath: testDir, targetPath: join(testDir, "a", "b.md") }),
+        ).resolves.toBeUndefined();
+      });
+
+      it("should accept a root that is itself a symbolic link", async () => {
+        const realRoot = join(testDir, "real");
+        await ensureDir(realRoot);
+        await symlink(realRoot, join(testDir, "linked"));
+        await expect(
+          assertNoSymlinkBelowRoot({
+            rootPath: join(testDir, "linked"),
+            targetPath: join(testDir, "linked", "a", "b.md"),
+          }),
+        ).resolves.toBeUndefined();
+      });
+
+      it("should refuse a target that is a symbolic link staying inside the root", async () => {
+        await writeFileContent(join(testDir, ".git", "config"), "[core]");
+        await ensureDir(join(testDir, "skills", "s"));
+        await symlink("../../.git/config", join(testDir, "skills", "s", "config"));
+        await expect(
+          assertNoSymlinkBelowRoot({
+            rootPath: testDir,
+            targetPath: join(testDir, "skills", "s", "config"),
+          }),
+        ).rejects.toThrow(SymlinkRefusedError);
+      });
+
+      it("should refuse a symlinked directory on the way to the target", async () => {
+        await ensureDir(join(testDir, ".git"));
+        await symlink(".git", join(testDir, "skills"));
+        await expect(
+          assertNoSymlinkBelowRoot({
+            rootPath: testDir,
+            targetPath: join(testDir, "skills", "s", "SKILL.md"),
+          }),
+        ).rejects.toThrow(/Refusing to follow a symbolic link/);
+      });
+
+      it("should refuse a dangling symbolic link", async () => {
+        await symlink("missing", join(testDir, "dangling"));
+        await expect(
+          assertNoSymlinkBelowRoot({ rootPath: testDir, targetPath: join(testDir, "dangling") }),
+        ).rejects.toThrow(PathOutsideRootError);
+      });
+
+      it("should refuse a target outside the root or the root itself", async () => {
+        await expect(
+          assertNoSymlinkBelowRoot({ rootPath: testDir, targetPath: join(testDir, "..", "x") }),
+        ).rejects.toThrow(PathOutsideRootError);
+        await expect(
+          assertNoSymlinkBelowRoot({ rootPath: testDir, targetPath: testDir }),
+        ).rejects.toThrow(PathOutsideRootError);
+      });
+    });
+
+    describe("assertPathResolvesInsideRoot", () => {
+      it("should accept a path that does not exist yet", async () => {
+        await expect(
+          assertPathResolvesInsideRoot({
+            rootPath: testDir,
+            targetPath: join(testDir, "a", "b", "c.md"),
+          }),
+        ).resolves.toBeUndefined();
+      });
+
+      it("should accept any path under a root that does not exist yet", async () => {
+        await expect(
+          assertPathResolvesInsideRoot({
+            rootPath: join(testDir, "missing-root"),
+            targetPath: join(testDir, "missing-root", "a", "b.md"),
+          }),
+        ).resolves.toBeUndefined();
+      });
+
+      it("should reject a root that is a dangling symbolic link", async () => {
+        const linkedRoot = join(testDir, "linked-root");
+        await symlink(join(testDir, "missing", "target"), linkedRoot);
+
+        await expect(
+          assertPathResolvesInsideRoot({
+            rootPath: linkedRoot,
+            targetPath: join(linkedRoot, "a.md"),
+          }),
+        ).rejects.toThrow("dangling symbolic link");
+      });
+
+      it("should accept a symbolic link that resolves inside the root", async () => {
+        const sharedDir = join(testDir, "shared");
+        await ensureDir(sharedDir);
+        await symlink(sharedDir, join(testDir, "linked"));
+
+        await expect(
+          assertPathResolvesInsideRoot({
+            rootPath: testDir,
+            targetPath: join(testDir, "linked", "nested", "file.md"),
+          }),
+        ).resolves.toBeUndefined();
+      });
+
+      it("should reject an ancestor symbolic link that resolves outside the root", async () => {
+        const rootDir = join(testDir, "project");
+        const outsideDir = join(testDir, "outside");
+        await ensureDir(rootDir);
+        await ensureDir(outsideDir);
+        await symlink(outsideDir, join(rootDir, "linked"));
+
+        await expect(
+          assertPathResolvesInsideRoot({
+            rootPath: rootDir,
+            targetPath: join(rootDir, "linked", "nested", "file.md"),
+          }),
+        ).rejects.toThrow("resolves outside");
+      });
+
+      it("should reject an existing file link that resolves outside the root", async () => {
+        const rootDir = join(testDir, "project");
+        const outsideFile = join(testDir, "outside.md");
+        await ensureDir(rootDir);
+        await writeFileContent(outsideFile, "secret");
+        await symlink(outsideFile, join(rootDir, "linked.md"));
+
+        await expect(
+          assertPathResolvesInsideRoot({
+            rootPath: rootDir,
+            targetPath: join(rootDir, "linked.md"),
+          }),
+        ).rejects.toThrow("resolves outside");
+      });
+
+      it("should reject a dangling symbolic link", async () => {
+        const rootDir = join(testDir, "project");
+        await ensureDir(rootDir);
+        await symlink(join(testDir, "missing", "dir"), join(rootDir, "dangling"));
+
+        await expect(
+          assertPathResolvesInsideRoot({
+            rootPath: rootDir,
+            targetPath: join(rootDir, "dangling", "file.md"),
+          }),
+        ).rejects.toThrow("dangling symbolic link");
+      });
+
+      it("should throw PathOutsideRootError only for a link that escapes the root", async () => {
+        const rootDir = join(testDir, "project");
+        const outsideDir = join(testDir, "outside");
+        await ensureDir(rootDir);
+        await ensureDir(outsideDir);
+        await symlink(outsideDir, join(rootDir, "linked"));
+        await symlink(join(testDir, "missing"), join(rootDir, "dangling"));
+        await symlink("loop", join(rootDir, "loop"));
+
+        await expect(
+          assertPathResolvesInsideRoot({ rootPath: rootDir, targetPath: join(rootDir, "linked") }),
+        ).rejects.toBeInstanceOf(PathOutsideRootError);
+        await expect(
+          assertPathResolvesInsideRoot({
+            rootPath: rootDir,
+            targetPath: join(rootDir, "dangling", "file.md"),
+          }),
+        ).rejects.toBeInstanceOf(PathOutsideRootError);
+        const loopError = await assertPathResolvesInsideRoot({
+          rootPath: rootDir,
+          targetPath: join(rootDir, "loop", "file.md"),
+        }).catch((error: unknown) => error);
+        expect(loopError).not.toBeInstanceOf(PathOutsideRootError);
+        expect(loopError).toMatchObject({ code: "ELOOP" });
+      });
+    });
+
     it("should reject a curated directory that is a symbolic link", async () => {
       const actualDir = join(testDir, "actual");
       const linkedDir = join(testDir, "linked");
@@ -367,90 +546,6 @@ describe("file utilities", () => {
     });
   });
 
-  describe("createPathResolver", () => {
-    it("should create a resolver function bound to outputRoot", () => {
-      const resolver = createPathResolver(testDir);
-      const resolved = resolver("subdir/file.txt");
-      expect(resolved).toBe(resolve(testDir, "subdir/file.txt"));
-    });
-
-    it("should work without outputRoot", () => {
-      const resolver = createPathResolver();
-      const path = "some/path";
-      expect(resolver(path)).toBe(path);
-    });
-  });
-
-  describe("JSON file operations", () => {
-    let testJsonPath: string;
-    const testData = { name: "test", value: 42, nested: { array: [1, 2, 3] } };
-
-    beforeEach(() => {
-      testJsonPath = join(testDir, "test.json");
-    });
-
-    describe("writeJsonFile", () => {
-      it("should write JSON file with default formatting", async () => {
-        await writeJsonFile(testJsonPath, testData);
-
-        const content = await readFileContent(testJsonPath);
-        expect(content).toContain('"name": "test"');
-        expect(JSON.parse(content)).toEqual(testData);
-      });
-
-      it("should write JSON file with custom indentation", async () => {
-        await writeJsonFile(testJsonPath, testData, 4);
-
-        const content = await readFileContent(testJsonPath);
-        expect(content).toContain('    "name": "test"');
-      });
-    });
-
-    describe("readJsonFile", () => {
-      beforeEach(async () => {
-        await writeJsonFile(testJsonPath, testData);
-      });
-
-      it("should read and parse JSON file correctly", async () => {
-        const result = await readJsonFile(testJsonPath);
-        expect(result).toEqual(testData);
-      });
-
-      it("should return typed result", async () => {
-        type TestType = {
-          name: string;
-          value: number;
-        };
-
-        const result = await readJsonFile<TestType>(testJsonPath);
-        expect(result.name).toBe("test");
-        expect(result.value).toBe(42);
-      });
-
-      it("should return default value when file doesn't exist", async () => {
-        const defaultValue = { default: true };
-        const result = await readJsonFile("nonexistent.json", defaultValue);
-        expect(result).toEqual(defaultValue);
-      });
-
-      it("should throw error when file doesn't exist and no default provided", async () => {
-        await expect(readJsonFile("nonexistent.json")).rejects.toThrow();
-      });
-
-      it("should throw error for invalid JSON", async () => {
-        await writeFileContent(testJsonPath, "invalid json content");
-        await expect(readJsonFile(testJsonPath)).rejects.toThrow();
-      });
-
-      it("should return default for invalid JSON when default provided", async () => {
-        await writeFileContent(testJsonPath, "invalid json content");
-        const defaultValue = { error: "fallback" };
-        const result = await readJsonFile(testJsonPath, defaultValue);
-        expect(result).toEqual(defaultValue);
-      });
-    });
-  });
-
   describe("directoryExists", () => {
     it("should return true for existing directory", async () => {
       expect(await directoryExists(testDir)).toBe(true);
@@ -643,34 +738,6 @@ describe("file utilities", () => {
 
       it("should return empty array for non-existent directory", async () => {
         const files = await listDirectoryEntryNames(join(testDir, "nonexistent"));
-        expect(files).toEqual([]);
-      });
-    });
-
-    describe("findFiles", () => {
-      beforeEach(async () => {
-        await writeFileContent(join(testDir, "file1.md"), "content1");
-        await writeFileContent(join(testDir, "file2.txt"), "content2");
-        await writeFileContent(join(testDir, "file3.md"), "content3");
-      });
-
-      it("should find files with default extension (.md)", async () => {
-        const files = await findFiles(testDir);
-
-        expect(files).toHaveLength(2);
-        expect(files).toContain(join(testDir, "file1.md"));
-        expect(files).toContain(join(testDir, "file3.md"));
-      });
-
-      it("should find files with custom extension", async () => {
-        const files = await findFiles(testDir, ".txt");
-
-        expect(files).toHaveLength(1);
-        expect(files).toContain(join(testDir, "file2.txt"));
-      });
-
-      it("should return empty array for non-existent directory", async () => {
-        const files = await findFiles(join(testDir, "nonexistent"));
         expect(files).toEqual([]);
       });
     });
@@ -1860,40 +1927,6 @@ describe("file utilities", () => {
           expect(results).toEqual([realFile]);
         });
       });
-    });
-  });
-
-  describe("findRuleFiles", () => {
-    it("should only return files from the rules directory", async () => {
-      const aiRulesDir = join(testDir, RULESYNC_RELATIVE_DIR_PATH);
-      const rulesDir = join(testDir, RULESYNC_RULES_RELATIVE_DIR_PATH);
-
-      await writeFileContent(join(aiRulesDir, "common.md"), "legacy content");
-      await writeFileContent(join(rulesDir, "common.md"), "new content");
-      await writeFileContent(join(rulesDir, "new-only.md"), "new only");
-
-      const ruleFiles = await findRuleFiles(aiRulesDir);
-
-      expect(ruleFiles).toEqual([join(rulesDir, "common.md"), join(rulesDir, "new-only.md")]);
-    });
-
-    it("should handle missing directories gracefully", async () => {
-      const aiRulesDir = join(testDir, "nonexistent");
-      const ruleFiles = await findRuleFiles(aiRulesDir);
-      expect(ruleFiles).toEqual([]);
-    });
-
-    it("should return only new location files when legacy is empty", async () => {
-      const aiRulesDir = join(testDir, RULESYNC_RELATIVE_DIR_PATH);
-      const rulesDir = join(testDir, RULESYNC_RULES_RELATIVE_DIR_PATH);
-
-      await writeFileContent(join(rulesDir, "rule1.md"), "content1");
-      await writeFileContent(join(rulesDir, "rule2.md"), "content2");
-
-      const ruleFiles = await findRuleFiles(aiRulesDir);
-
-      expect(ruleFiles).toHaveLength(2);
-      expect(ruleFiles.every((f) => f.includes("/rules/"))).toBe(true);
     });
   });
 

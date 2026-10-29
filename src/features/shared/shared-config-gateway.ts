@@ -1216,9 +1216,10 @@ export const POOL_GLOBAL_SETTINGS_SHARED_FILE_KEY = ".config/poolside/settings.y
 
 /**
  * Build the `SHARED_CONFIG_OWNERSHIP` lookup key from a tool's settable paths.
- * Mirrors `sharedFileKey` in `src/lib/shared-file-derive.ts` (kept separate so
- * feature classes don't pull the processor registry through this module and
- * create an import cycle); the ownership lock-step test keeps the two aligned.
+ * `src/lib/shared-file-derive.ts` keys the registry-derived writers with this
+ * same function, so the ownership lock-step test compares like with like. It
+ * lives here rather than there so feature classes don't pull the processor
+ * registry through this module and create an import cycle.
  * Lets a tool whose file lives at a scope-dependent path (`.zed/settings.json`
  * vs `.config/zed/settings.json`) resolve its declaration from the settable
  * paths it already holds.
@@ -1555,14 +1556,19 @@ export const SHARED_CONFIG_OWNERSHIP: Readonly<Record<string, SharedConfigFileDe
   },
   // Copilot CLI user settings (`~/.copilot/settings.json`): the same file the
   // CLI writes its own preferences into, so only the two URL lists, the
-  // `disableAllHooks` switch and `disabledMcpServers` are owned.
+  // `defaultPermissionMode` startup mode (patched only when the `copilotcli`
+  // override authors it), the `disableAllHooks` switch and
+  // `disabledMcpServers` are owned.
   ".copilot/settings.json": {
     format: "json",
     invalidRootPolicy: "error",
     features: {
       hooks: { kind: "replace-owned-keys", ownedKeys: ["disableAllHooks"] },
       mcp: { kind: "replace-owned-keys", ownedKeys: ["disabledMcpServers"] },
-      permissions: { kind: "replace-owned-keys", ownedKeys: ["allowedUrls", "deniedUrls"] },
+      permissions: {
+        kind: "replace-owned-keys",
+        ownedKeys: ["allowedUrls", "deniedUrls", "defaultPermissionMode"],
+      },
     },
   },
   // VS Code workspace settings (`.vscode/settings.json`): a general-purpose
@@ -1789,13 +1795,20 @@ export const SHARED_CONFIG_OWNERSHIP: Readonly<Record<string, SharedConfigFileDe
   // place and an unparseable root is refused rather than replaced. Hooks own
   // the `hooks` key; permissions own the `permissions` key, and the adapter
   // re-spreads the sibling keys of that object (`defaultMode`,
-  // `additionalDirectories`, ...).
+  // `additionalDirectories`, ...), plus the top-level groups the `codebuddy`
+  // override authors (`autoReview`, `autoMode`, `memory`), re-spread by the
+  // adapter so their other keys are kept. Each is only in the patch when
+  // authored, so a value the user set by hand survives an unrelated
+  // regeneration.
   ".codebuddy/settings.json": {
     format: "json",
     invalidRootPolicy: "error",
     features: {
       hooks: { kind: "replace-owned-keys", ownedKeys: ["hooks"] },
-      permissions: { kind: "replace-owned-keys", ownedKeys: ["permissions"] },
+      permissions: {
+        kind: "replace-owned-keys",
+        ownedKeys: ["permissions", "autoReview", "autoMode", "memory"],
+      },
     },
   },
   // Command Code settings: the project file (`.commandcode/settings.json`) and
@@ -1989,7 +2002,8 @@ export const SHARED_CONFIG_OWNERSHIP: Readonly<Record<string, SharedConfigFileDe
     format: "jsonc",
     features: {
       mcp: { kind: "replace-owned-keys", ownedKeys: ["mcp", "tools"] },
-      permissions: { kind: "replace-owned-keys", ownedKeys: ["permission"] },
+      // `permission` (OpenCode V1) and `permissions` (OpenCode V2).
+      permissions: { kind: "replace-owned-keys", ownedKeys: ["permission", "permissions"] },
       rules: { kind: "replace-owned-keys", ownedKeys: ["instructions"] },
     },
   },
@@ -1997,7 +2011,8 @@ export const SHARED_CONFIG_OWNERSHIP: Readonly<Record<string, SharedConfigFileDe
     format: "jsonc",
     features: {
       mcp: { kind: "replace-owned-keys", ownedKeys: ["mcp", "tools"] },
-      permissions: { kind: "replace-owned-keys", ownedKeys: ["permission"] },
+      // `permission` (OpenCode V1) and `permissions` (OpenCode V2).
+      permissions: { kind: "replace-owned-keys", ownedKeys: ["permission", "permissions"] },
       // OpenCode reads `instructions` from the global config too; the rules
       // feature registers global non-root rules here (recomputed from the
       // existing list before being applied, like the project-scope entry).
@@ -2093,7 +2108,7 @@ export const SHARED_CONFIG_OWNERSHIP: Readonly<Record<string, SharedConfigFileDe
     },
   },
   // Mistral Vibe config: mcp
-  // owns `mcp_servers`; permissions owns `tools`/`enabled_tools`/`disabled_tools`.
+  // owns `mcp_servers`; permissions owns `tools`/`enabled_tools`/`disabled_tools`/`enable_subagents`/`outside_workdir`.
   // `tools` is recomputed from the existing file (unmanaged tool entries and
   // sensitive-pattern overrides preserved) before being applied.
   [VIBE_CONFIG_SHARED_FILE_KEY]: {
@@ -2102,14 +2117,20 @@ export const SHARED_CONFIG_OWNERSHIP: Readonly<Record<string, SharedConfigFileDe
       mcp: { kind: "replace-owned-keys", ownedKeys: ["mcp_servers"] },
       permissions: {
         kind: "replace-owned-keys",
-        ownedKeys: ["tools", "enabled_tools", "disabled_tools"],
+        ownedKeys: [
+          "tools",
+          "enabled_tools",
+          "disabled_tools",
+          "enable_subagents",
+          "outside_workdir",
+        ],
       },
     },
   },
   [KIMI_CODE_CONFIG_SHARED_FILE_KEY]: KIMI_CODE_CONFIG_DECLARATION,
   [KIMI_CODE_HOME_CONFIG_SHARED_FILE_KEY]: KIMI_CODE_CONFIG_DECLARATION,
   // Reasonix project config (`./reasonix.toml`): mcp owns `plugins`;
-  // permissions owns `permissions`/`sandbox`/`agent`. All three are recomputed
+  // permissions owns `permissions`/`sandbox`/`agent`/`tools`. All are recomputed
   // from the existing file (unmanaged entries and sibling override keys
   // preserved) before being applied. `ignore` writes `Read(...)` entries into
   // `permissions.deny` under the same entry-level rule as `.claude/settings.json`
@@ -2119,7 +2140,10 @@ export const SHARED_CONFIG_OWNERSHIP: Readonly<Record<string, SharedConfigFileDe
     features: {
       ignore: { kind: "custom", policyFunction: "applyIgnoreReadDenies" },
       mcp: { kind: "replace-owned-keys", ownedKeys: ["plugins"] },
-      permissions: { kind: "replace-owned-keys", ownedKeys: ["permissions", "sandbox", "agent"] },
+      permissions: {
+        kind: "replace-owned-keys",
+        ownedKeys: ["permissions", "sandbox", "agent", "tools"],
+      },
     },
   },
   // Reasonix global config (`~/.reasonix/config.toml`) — same shape as the
@@ -2129,7 +2153,10 @@ export const SHARED_CONFIG_OWNERSHIP: Readonly<Record<string, SharedConfigFileDe
     features: {
       ignore: { kind: "custom", policyFunction: "applyIgnoreReadDenies" },
       mcp: { kind: "replace-owned-keys", ownedKeys: ["plugins"] },
-      permissions: { kind: "replace-owned-keys", ownedKeys: ["permissions", "sandbox", "agent"] },
+      permissions: {
+        kind: "replace-owned-keys",
+        ownedKeys: ["permissions", "sandbox", "agent", "tools"],
+      },
     },
   },
   [ROVODEV_CONFIG_SHARED_FILE_KEY]: {

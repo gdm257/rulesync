@@ -2,6 +2,7 @@ import { z } from "zod/mini";
 
 import { RULESYNC_MCP_RELATIVE_FILE_PATH } from "../../constants/rulesync-paths.js";
 import { FeatureProcessor } from "../../types/feature-processor.js";
+import type { FeatureOptions } from "../../types/features.js";
 import { RulesyncFile } from "../../types/rulesync-file.js";
 import { ToolFile } from "../../types/tool-file.js";
 import { mcpProcessorToolTargetTuple } from "../../types/tool-target-tuples.js";
@@ -49,6 +50,7 @@ import { MusecodeMcp } from "./musecode-mcp.js";
 import { OmpMcp } from "./omp-mcp.js";
 import { OpenclawMcp } from "./openclaw-mcp.js";
 import { OpencodeMcp } from "./opencode-mcp.js";
+import { Opencodev1Mcp } from "./opencodev1-mcp.js";
 import { PiMcp } from "./pi-mcp.js";
 import { PoolMcp } from "./pool-mcp.js";
 import { QoderMcp } from "./qoder-mcp.js";
@@ -491,11 +493,14 @@ export const toolMcpFactories = new Map<McpProcessorToolTarget, ToolMcpFactory>(
       meta: {
         supportsProject: true,
         supportsGlobal: true,
-        // Droid documents a per-server `disabledTools` ("Tool names to exclude
-        // from this server. Excluded tools are never loaded into context") and
-        // no allowlist counterpart, so the filter is denylist-only.
-        // https://docs.factory.ai/cli/configuration/mcp
-        supportsEnabledTools: false,
+        // Droid documents both per-server filters: `enabledTools` ("When the
+        // list is non-empty, only these tools are loaded") and `disabledTools`
+        // ("Excluded tools are never loaded into context"); a tool named in both
+        // stays excluded. The adapter passes both through unchanged, except
+        // that it skips a server with an empty `enabledTools` (see
+        // `FactorydroidMcp`).
+        // https://docs.factory.com/harness/mcp
+        supportsEnabledTools: true,
         supportsDisabledTools: true,
       },
     },
@@ -733,6 +738,18 @@ export const toolMcpFactories = new Map<McpProcessorToolTarget, ToolMcpFactory>(
     "opencode",
     {
       class: OpencodeMcp,
+      meta: {
+        supportsProject: true,
+        supportsGlobal: true,
+        supportsEnabledTools: true,
+        supportsDisabledTools: true,
+      },
+    },
+  ],
+  [
+    "opencodev1",
+    {
+      class: Opencodev1Mcp,
       meta: {
         supportsProject: true,
         supportsGlobal: true,
@@ -1148,6 +1165,7 @@ export class McpProcessor extends FeatureProcessor {
   private readonly toolTarget: McpProcessorToolTarget;
   private readonly global: boolean;
   private readonly getFactory: GetFactory;
+  private readonly featureOptions?: FeatureOptions;
 
   constructor({
     outputRoot = process.cwd(),
@@ -1158,6 +1176,7 @@ export class McpProcessor extends FeatureProcessor {
     dryRun = false,
     allowSymlinkEscape = false,
     logger,
+    featureOptions,
   }: {
     outputRoot?: string;
     inputRoots?: readonly [string, ...string[]] | readonly string[];
@@ -1167,6 +1186,7 @@ export class McpProcessor extends FeatureProcessor {
     dryRun?: boolean;
     allowSymlinkEscape?: boolean;
     logger: Logger;
+    featureOptions?: FeatureOptions;
   }) {
     super({ outputRoot, inputRoots, dryRun, logger, allowSymlinkEscape });
     const result = McpProcessorToolTargetSchema.safeParse(toolTarget);
@@ -1178,6 +1198,7 @@ export class McpProcessor extends FeatureProcessor {
     this.toolTarget = result.data;
     this.global = global;
     this.getFactory = getFactory;
+    this.featureOptions = featureOptions;
   }
 
   /**
@@ -1286,6 +1307,7 @@ export class McpProcessor extends FeatureProcessor {
           rulesyncMcp: filteredRulesyncMcp,
           global: this.global,
           logger: this.logger,
+          featureOptions: this.featureOptions,
         });
       }),
     );

@@ -15,7 +15,7 @@ const EnvVarNameSchema = z
  * `source = "remote"` reads from the remote executor environment.
  * @see https://learn.chatgpt.com/docs/extend/mcp
  */
-export const EnvVarEntrySchema = z.union([
+const EnvVarEntrySchema = z.union([
   EnvVarNameSchema,
   // Strict, unlike the loose objects elsewhere in this file: upstream's
   // `McpServerEnvVar` denies unknown fields, so one stray key here
@@ -47,7 +47,7 @@ export function isEnvVarEntryArray(value: unknown): value is (string | { name: s
  * @see https://github.com/openai/codex/blob/rust-v0.161.0/codex-rs/config/src/mcp_types.rs
  * @see https://learn.chatgpt.com/docs/config-file/config-reference
  */
-export const CodexcliMcpToolConfigSchema = z.looseObject({
+const CodexcliMcpToolConfigSchema = z.looseObject({
   approval_mode: z.optional(z.enum(["auto", "prompt", "writes", "approve"])),
   output_token_limit: z.optional(z.int().check(z.positive())),
 });
@@ -171,7 +171,7 @@ export const McpServerSchema = z.looseObject({
   // ZCode-specific: the per-server `oauth` ZCode runs for an http/sse server,
   // `{ type: "client_credentials", clientId, clientSecret, clientName?, scope? }`
   // or `{ type: "authorization_code", clientId?, clientSecret?, clientName?,
-  // redirectPath?, scope? }` (read off the 3.14.3/3.15.3 runtime schema).
+  // redirectPath?, scope? }` (read off the 3.14.3–3.16.2 runtime schema).
   // Written as `oauth` by `zcode-mcp.ts` and stripped by
   // `RulesyncMcp.getMcpServers()`, like the `crush*` OAuth keys: the client
   // secret must not be copied into every other tool's config, and the

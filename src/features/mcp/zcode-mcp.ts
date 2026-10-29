@@ -7,7 +7,6 @@ import {
   ZCODE_MCP_CONFIG_KEY,
   ZCODE_MCP_SERVERS_KEY,
 } from "../../constants/zcode-paths.js";
-import { ValidationResult } from "../../types/ai-file.js";
 import { McpServers } from "../../types/mcp.js";
 import { readFileContentOrNull } from "../../utils/file.js";
 import { type Logger } from "../../utils/logger.js";
@@ -21,6 +20,7 @@ import {
 import {
   declaresNoTransport,
   isRemoteMcpServer,
+  resolveHttpOrSseRemoteType,
   resolveLocalMcpCommand,
   resolveRemoteMcpUrl,
   warnAndSkipMcpServer,
@@ -51,30 +51,8 @@ function parseZcodeConfig(fileContent: string, filePath?: string): Record<string
 }
 
 /**
- * The remote transports ZCode's config is taken to accept, spelled the way it
- * writes them. ZCode's own MCP page documents remote servers only through its
- * UI ("Service URL" plus optional headers) and shows a JSON example for stdio
- * servers alone, so the `http`/`sse` spelling below is inferred from the JSON
- * Z.ai documents for the other MCP clients it supports rather than read off a
- * ZCode example. `streamable-http` is the canonical rulesync name for what
- * those configs call `http`; everything else is left to the caller to reject.
- *
- * @see https://zcode.z.ai/en/docs/mcp-services
- */
-function asZcodeRemoteType(stated: string | undefined, url: string): "http" | "sse" | undefined {
-  if (stated === "sse") return "sse";
-  if (stated === "http" || stated === "streamable-http") return "http";
-  if (stated === undefined) {
-    // With no transport stated, a `ws://`/`wss://` URL is not something ZCode
-    // can reach; every other URL is HTTP, its default remote transport.
-    return /^wss?:\/\//i.test(url) ? undefined : "http";
-  }
-  return undefined;
-}
-
-/**
  * The keys each OAuth flow of ZCode's per-server `oauth` union accepts on a
- * remote server, and which of them are required. Read off the 3.14.3/3.15.3
+ * remote server, and which of them are required. Read off the 3.14.3–3.16.2
  * runtime config schema, since ZCode's MCP page only says to "enable OAuth for
  * the service in its configuration". Both variants are strict, so any other
  * key would make ZCode skip the server.
@@ -218,7 +196,11 @@ function resolveZcodeTimeoutMs({
 
 /**
  * The per-server keys ZCode reads on every transport: `timeoutMs`,
- * `protocolVersion` and the enable toggle (`enableKey`).
+ * `protocolVersion`, `alwaysLoad` and the enable toggle (`enableKey`).
+ *
+ * `alwaysLoad` (added in 3.16.2 alongside tool search) keeps a server's tools
+ * loaded up front instead of deferring them behind tool search. ZCode's schema
+ * types it as a boolean, so any other value is dropped with a warning.
  */
 function toZcodeCommonKeys({
   serverName,
@@ -244,6 +226,14 @@ function toZcodeCommonKeys({
       `ZCode MCP server "${serverName}": dropping protocolVersion ${JSON.stringify(protocolVersion)}, as ZCode accepts only ${[...ZCODE_PROTOCOL_VERSIONS].map((v) => JSON.stringify(v)).join(", ")}.`,
     );
   }
+  const { alwaysLoad } = config;
+  if (typeof alwaysLoad === "boolean") {
+    common.alwaysLoad = alwaysLoad;
+  } else if (alwaysLoad !== undefined) {
+    logger?.warn(
+      `ZCode MCP server "${serverName}": dropping alwaysLoad ${JSON.stringify(alwaysLoad)}, as it must be a boolean.`,
+    );
+  }
   if (config.disabled === true) {
     common[enableKey] = false;
   }
@@ -259,11 +249,11 @@ function toZcodeCommonKeys({
  * absent.
  *
  * Every server also carries `timeoutMs` (from the canonical `timeout`, or an
- * explicit `timeoutMs`) and an allow-listed `protocolVersion`; stdio servers
- * carry `cwd`, and remote servers an `oauth` built from the namespaced
- * `zcodeOauth`. That key is stripped by `RulesyncMcp.getMcpServers()`, so it
+ * explicit `timeoutMs`), an allow-listed `protocolVersion` and a boolean
+ * `alwaysLoad`; stdio servers carry `cwd`, and remote servers an `oauth` built
+ * from the namespaced `zcodeOauth`. That key is stripped by `RulesyncMcp.getMcpServers()`, so it
  * is read from the authored server through `rawServerOf`. ZCode's docs do not
- * name these keys, so they follow the 3.14.3/3.15.3 runtime's per-server
+ * name these keys, so they follow the 3.14.3–3.16.2 runtime's per-server
  * schema, which is strict: an unknown key makes ZCode skip the server, which
  * is why the output stays a whitelist.
  *
@@ -309,7 +299,16 @@ export function convertToZcodeFormat({
         continue;
       }
       const stated = config.type ?? config.transport;
-      const type = asZcodeRemoteType(stated, url);
+      // The remote transports ZCode's config is taken to accept, spelled the way it
+      // writes them. ZCode's own MCP page documents remote servers only through its
+      // UI ("Service URL" plus optional headers) and shows a JSON example for stdio
+      // servers alone, so the `http`/`sse` spelling below is inferred from the JSON
+      // Z.ai documents for the other MCP clients it supports rather than read off a
+      // ZCode example. `streamable-http` is the canonical rulesync name for what
+      // those configs call `http`; everything else is left to the caller to reject.
+      //
+      // @see https://zcode.z.ai/en/docs/mcp-services
+      const type = resolveHttpOrSseRemoteType({ stated, url });
       if (type === undefined) {
         // Rewriting a WebSocket server as `http` would hand ZCode a server it
         // cannot connect to, so it is skipped out loud instead (the
@@ -551,10 +550,6 @@ export class ZcodeMcp extends ToolMcp {
     return this.toRulesyncMcpDefault({
       fileContent: JSON.stringify({ mcpServers: converted }, null, 2),
     });
-  }
-
-  validate(): ValidationResult {
-    return { success: true, error: null };
   }
 
   static forDeletion({

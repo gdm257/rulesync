@@ -2,7 +2,7 @@ import { basename, join, posix, resolve, sep } from "node:path";
 
 import { Semaphore } from "es-toolkit/promise";
 
-import type { SourceEntry } from "../config/config.js";
+import { getSourceTransport, type SourceEntry } from "../config/config.js";
 import { SKILL_FILE_NAME } from "../constants/general.js";
 import {
   CURATED_RULES_FEATURE_SUBDIR,
@@ -470,7 +470,7 @@ async function prefetchGithubSources(params: {
 
 /** Whether the prefetch lists and downloads this source through the GitHub API. */
 function isListedThroughGithubApi(sourceEntry: SourceEntry): boolean {
-  if ((sourceEntry.transport ?? "github") !== "github") {
+  if (getSourceTransport(sourceEntry) !== "github") {
     return false;
   }
   try {
@@ -484,7 +484,7 @@ function isListedThroughGithubApi(sourceEntry: SourceEntry): boolean {
 
 /** Whether this is a GitLab source, which the serial pass does not support yet. */
 function isGitlabSource(sourceEntry: SourceEntry): boolean {
-  if ((sourceEntry.transport ?? "github") !== "github") {
+  if (getSourceTransport(sourceEntry) !== "github") {
     return false;
   }
   try {
@@ -552,7 +552,11 @@ async function resolvePrefetchRef(params: {
   context: GithubPrefetchContext;
 }): Promise<string> {
   const { parsed, locked, context } = params;
-  if (locked && !context.updateSources) {
+  if (
+    locked &&
+    !context.updateSources &&
+    lockedRefMatchesDeclared({ locked, declaredRef: parsed.ref })
+  ) {
     return locked.resolvedRef;
   }
   const { client, semaphore } = context;
@@ -878,7 +882,7 @@ export async function getInstalledSourceSkillNames({
   const curatedDir = join(projectRoot, RULESYNC_CURATED_SKILLS_RELATIVE_DIR_PATH);
   const skillNames = new Set<string>();
   for (const source of sources) {
-    const npmTransport = (source.transport ?? "github") === "npm";
+    const npmTransport = getSourceTransport(source) === "npm";
     const entry = npmTransport
       ? getNpmLockedSource(npmLock, source.source)
       : getLockedSource(lock, source.source);
@@ -923,7 +927,7 @@ export async function getInstalledSourceRuleNames({
     if (getSourceFilters(source).rules === undefined) {
       continue;
     }
-    const npmTransport = (source.transport ?? "github") === "npm";
+    const npmTransport = getSourceTransport(source) === "npm";
     const entry = npmTransport
       ? getNpmLockedSource(npmLock, source.source)
       : getLockedSource(lock, source.source);
@@ -1017,7 +1021,7 @@ async function fetchSingleSource(params: {
 }> {
   const { sourceEntry, lock, npmLock } = params;
   assertNonEmptySelections(sourceEntry);
-  if ((sourceEntry.transport ?? "github") === "npm") {
+  if (getSourceTransport(sourceEntry) === "npm") {
     const result = await fetchSourceViaNpm({
       sourceEntry,
       projectRoot: params.projectRoot,
@@ -1180,6 +1184,66 @@ function logGitClientHints(params: { error: GitClientError; logger: Logger }): v
 }
 
 /**
+ * The ref a git or GitHub source declares in the manifest: its `ref` field,
+ * else (GitHub transport) a ref written into the source string itself.
+ * `undefined` when it declares none and installs the default branch.
+ */
+function getDeclaredSourceRef(sourceEntry: SourceEntry): string | undefined {
+  if (sourceEntry.ref !== undefined || sourceEntry.transport === "git") {
+    return sourceEntry.ref;
+  }
+  return parseSource(sourceEntry.source).ref;
+}
+
+/**
+ * Whether a lock entry was written for the ref the manifest declares now. A
+ * declared ref that differs from the locked `requestedRef` is resolved afresh
+ * (and fails `--frozen`), so editing the ref in the manifest cannot keep
+ * installing the commit resolved for the old one.
+ *
+ * An entry that records no `requestedRef` (a migrated legacy lock, or a
+ * hand-written one) still matches: it says nothing that contradicts the
+ * declared ref, and refusing it would gain nothing, since whoever can edit the
+ * lock can also write any `requestedRef`. The declared ref is recorded on it
+ * the next time the entry is written.
+ *
+ * A source that declares no ref also matches: its locked `requestedRef` is the
+ * default branch it resolved to, which cannot be told apart from a ref that
+ * was dropped from the manifest without asking the remote.
+ */
+function lockedRefMatchesDeclared(params: {
+  locked: LockedSource;
+  declaredRef: string | undefined;
+}): boolean {
+  const { locked, declaredRef } = params;
+  return (
+    declaredRef === undefined ||
+    locked.requestedRef === undefined ||
+    locked.requestedRef === declaredRef
+  );
+}
+
+/** The git and GitHub sources whose declared ref differs from the locked one. */
+function describeDriftedSourceRefs(params: {
+  lock: SourcesLock;
+  sources: SourceEntry[];
+}): string[] {
+  const { lock, sources } = params;
+  const drifted: string[] = [];
+  for (const source of sources) {
+    if (source.transport === "npm" || hasEmptySelection(source)) continue;
+    const locked = getLockedSource(lock, source.source);
+    const declaredRef = getDeclaredSourceRef(source);
+    if (locked && !lockedRefMatchesDeclared({ locked, declaredRef })) {
+      drifted.push(
+        `${source.source} (declared=${declaredRef}, lock=${locked.requestedRef ?? "(none)"})`,
+      );
+    }
+  }
+  return drifted;
+}
+
+/**
  * Frozen mode: validate the lockfiles cover every declared source. Throws with
  * remediation guidance listing any uncovered source keys. npm-transport
  * sources are checked against the npm lockfile; everything else against the
@@ -1201,7 +1265,7 @@ function assertFrozenLockCoversSources(params: {
       continue;
     }
     const locked =
-      (source.transport ?? "github") === "npm"
+      getSourceTransport(source) === "npm"
         ? getNpmLockedSource(npmLock, source.source)
         : getLockedSource(lock, source.source);
     const filters = getSourceFilters(source);
@@ -1219,6 +1283,12 @@ function assertFrozenLockCoversSources(params: {
   if (missingKeys.length > 0) {
     throw new Error(
       `Frozen install failed: lockfile is missing entries or does not cover the declared selection for: ${missingKeys.join(", ")}. Run 'rulesync install' to update the lockfile.`,
+    );
+  }
+  const driftedRefs = describeDriftedSourceRefs({ lock, sources });
+  if (driftedRefs.length > 0) {
+    throw new Error(
+      `Frozen install failed: declared ref does not match the lockfile for: ${driftedRefs.join(", ")}. Run 'rulesync install' to update the lockfile.`,
     );
   }
 }
@@ -1260,7 +1330,7 @@ async function fetchSourceByTransport(params: {
     frozen,
     logger,
   } = params;
-  const transport = sourceEntry.transport ?? "github";
+  const transport = getSourceTransport(sourceEntry);
   if (transport === "git") {
     return fetchSourceViaGit({
       sourceEntry,
@@ -1297,9 +1367,7 @@ function pruneStaleLockEntries(params: {
 }): SourcesLock {
   const { lock, sources, logger } = params;
   const sourceKeys = new Set(
-    sources
-      .filter((s) => (s.transport ?? "github") !== "npm")
-      .map((s) => normalizeSourceKey(s.source)),
+    sources.filter((s) => getSourceTransport(s) !== "npm").map((s) => normalizeSourceKey(s.source)),
   );
   const prunedSources: typeof lock.sources = {};
   for (const [key, value] of Object.entries(lock.sources)) {
@@ -1324,7 +1392,7 @@ function pruneStaleNpmLockEntries(params: {
   const { npmLock, sources, logger } = params;
   const sourceKeys = new Set(
     sources
-      .filter((s) => (s.transport ?? "github") === "npm")
+      .filter((s) => getSourceTransport(s) === "npm")
       .map((s) => normalizeNpmSourceKey(s.source)),
   );
   const prunedSources: typeof npmLock.sources = {};
@@ -1348,12 +1416,12 @@ async function cleanUnlistedSourceArtifacts(params: {
   const { projectRoot, lock, npmLock, sources, logger } = params;
   const activeGitKeys = new Set(
     sources
-      .filter((source) => (source.transport ?? "github") !== "npm")
+      .filter((source) => getSourceTransport(source) !== "npm")
       .map((source) => normalizeSourceKey(source.source)),
   );
   const activeNpmKeys = new Set(
     sources
-      .filter((source) => (source.transport ?? "github") === "npm")
+      .filter((source) => getSourceTransport(source) === "npm")
       .map((source) => normalizeNpmSourceKey(source.source)),
   );
   const activeEntries = [
@@ -1571,6 +1639,7 @@ async function replaceCuratedRules(params: {
   localRuleNames: Set<string>;
   alreadyFetchedRuleNames: Set<string>;
   compareLockedIntegrity: boolean;
+  frozen: boolean;
   logger: Logger;
 }): Promise<Record<string, LockedRule>> {
   const {
@@ -1583,6 +1652,7 @@ async function replaceCuratedRules(params: {
     localRuleNames,
     alreadyFetchedRuleNames,
     compareLockedIntegrity,
+    frozen,
     logger,
   } = params;
   const protectedRuleNames = alreadyFetchedRuleNames;
@@ -1620,6 +1690,7 @@ async function replaceCuratedRules(params: {
         resolvedRef,
         sourceKey,
         compareLockedIntegrity,
+        frozen,
         logger,
       });
     }
@@ -1705,6 +1776,24 @@ function isValidRuleName(ruleName: string): boolean {
   );
 }
 
+/**
+ * A fetched artifact whose content no longer matches the integrity recorded
+ * for the same resolved ref. Under `--frozen` that is fatal — the lockfile is
+ * the contract, and the gh transport refuses the same case — otherwise it is
+ * reported and the new content is taken.
+ */
+function reportIntegrityMismatch(params: {
+  message: string;
+  frozen: boolean;
+  logger: Logger;
+}): void {
+  const { message, frozen, logger } = params;
+  if (frozen) {
+    throw new Error(`${message} Refusing to install it under --frozen.`);
+  }
+  logger.warn(message);
+}
+
 async function writeRuleAndComputeIntegrity(params: {
   rule: RemoteRuleFile;
   curatedDir: string;
@@ -1712,6 +1801,7 @@ async function writeRuleAndComputeIntegrity(params: {
   resolvedRef: string;
   sourceKey: string;
   compareLockedIntegrity?: boolean;
+  frozen: boolean;
   logger: Logger;
 }): Promise<LockedRule> {
   const {
@@ -1721,11 +1811,11 @@ async function writeRuleAndComputeIntegrity(params: {
     resolvedRef,
     sourceKey,
     compareLockedIntegrity = true,
+    frozen,
     logger,
   } = params;
   const relativePath = `${rule.name}.md`;
   checkPathTraversal({ relativePath, intendedRootDir: curatedDir });
-  await writeFileContent(join(curatedDir, relativePath), rule.content);
   const integrity = computeRuleIntegrity(rule.content);
   const lockedRuleEntry = locked?.rules?.[rule.name];
   if (
@@ -1734,10 +1824,13 @@ async function writeRuleAndComputeIntegrity(params: {
     lockedRuleEntry.integrity !== integrity &&
     resolvedRef === locked?.resolvedRef
   ) {
-    logger.warn(
-      `Integrity mismatch for rule "${rule.name}" from ${sourceKey}: expected "${lockedRuleEntry.integrity}", got "${integrity}". Content may have been tampered with.`,
-    );
+    reportIntegrityMismatch({
+      message: `Integrity mismatch for rule "${rule.name}" from ${sourceKey}: expected "${lockedRuleEntry.integrity}", got "${integrity}". Content may have been tampered with.`,
+      frozen,
+      logger,
+    });
   }
+  await writeFileContent(join(curatedDir, relativePath), rule.content);
   return { integrity };
 }
 
@@ -1752,34 +1845,44 @@ async function writeSkillAndComputeIntegrity(params: {
   locked: LockedSource | undefined;
   resolvedSha: string;
   sourceKey: string;
+  frozen: boolean;
   logger: Logger;
 }): Promise<LockedSkill> {
-  const { skillName, files, curatedDir, locked, resolvedSha, sourceKey, logger } = params;
-  const written: Array<{ path: string; content: string }> = [];
-
+  const { skillName, files, curatedDir, locked, resolvedSha, sourceKey, frozen, logger } = params;
   for (const file of files) {
     checkPathTraversal({
       relativePath: file.relativePath,
       intendedRootDir: join(curatedDir, skillName),
     });
-    const filePath = join(curatedDir, skillName, file.relativePath);
-    await writeFileContent(filePath, file.content);
-    if (file.executable === true) {
-      await applyFileMode(filePath, 0o755);
-    }
-    written.push({ path: file.relativePath, content: file.content });
   }
 
-  const integrity = computeSkillIntegrity(written);
+  // Compare before writing, so a mismatch under --frozen writes none of this
+  // skill's files. It does not leave the curated directory as it was:
+  // cleanPreviousCuratedSkills has already removed the source's locked skills,
+  // and skills processed earlier in the same source have already been
+  // written. Unlike rules, skills are not rolled back.
+  const integrity = computeSkillIntegrity(
+    files.map((file) => ({ path: file.relativePath, content: file.content })),
+  );
   const lockedSkillEntry = locked?.skills[skillName];
   if (
     lockedSkillEntry?.integrity &&
     lockedSkillEntry.integrity !== integrity &&
     resolvedSha === locked?.resolvedRef
   ) {
-    logger.warn(
-      `Integrity mismatch for skill "${skillName}" from ${sourceKey}: expected "${lockedSkillEntry.integrity}", got "${integrity}". Content may have been tampered with.`,
-    );
+    reportIntegrityMismatch({
+      message: `Integrity mismatch for skill "${skillName}" from ${sourceKey}: expected "${lockedSkillEntry.integrity}", got "${integrity}". Content may have been tampered with.`,
+      frozen,
+      logger,
+    });
+  }
+
+  for (const file of files) {
+    const filePath = join(curatedDir, skillName, file.relativePath);
+    await writeFileContent(filePath, file.content);
+    if (file.executable === true) {
+      await applyFileMode(filePath, 0o755);
+    }
   }
 
   return { integrity };
@@ -2035,13 +2138,13 @@ export async function resolveGithubFetchRef(params: {
   logger: Logger;
 }): Promise<{ ref: string; resolvedSha: string; requestedRef: string | undefined }> {
   const { parsed, locked, updateSources, sourceKey, client, logger } = params;
-  if (locked && !updateSources) {
+  if (locked && !updateSources && lockedRefMatchesDeclared({ locked, declaredRef: parsed.ref })) {
     // Use the locked SHA for deterministic fetching
     logger.debug(`Using locked ref for ${sourceKey}: ${locked.resolvedRef}`);
     return {
       ref: locked.resolvedRef,
       resolvedSha: locked.resolvedRef,
-      requestedRef: locked.requestedRef,
+      requestedRef: locked.requestedRef ?? parsed.ref,
     };
   }
   // Resolve the ref (or default branch) to a SHA
@@ -2169,9 +2272,7 @@ async function canReuseLockedSkills(params: {
  */
 function resolveSkillsSourcePath(sourceEntry: SourceEntry): string {
   const embeddedPath =
-    (sourceEntry.transport ?? "github") === "github"
-      ? parseSource(sourceEntry.source).path
-      : undefined;
+    getSourceTransport(sourceEntry) === "github" ? parseSource(sourceEntry.source).path : undefined;
   return sourceEntry.path ?? embeddedPath ?? "skills";
 }
 
@@ -2236,7 +2337,7 @@ async function fetchRulesByTransport(params: {
   frozen: boolean;
   logger: Logger;
 }): Promise<{ ruleCount: number; fetchedRuleNames: string[]; updatedLock: SourcesLock }> {
-  if ((params.sourceEntry.transport ?? "github") === "git") {
+  if (getSourceTransport(params.sourceEntry) === "git") {
     return fetchRulesViaGit(params);
   }
   return fetchRulesViaGithub(params);
@@ -2251,6 +2352,7 @@ async function fetchRulesViaGithub(params: {
   alreadyFetchedRuleNames: Set<string>;
   updateSources: boolean;
   forceRefetch: boolean;
+  frozen: boolean;
   logger: Logger;
 }): Promise<{ ruleCount: number; fetchedRuleNames: string[]; updatedLock: SourcesLock }> {
   const {
@@ -2262,6 +2364,7 @@ async function fetchRulesViaGithub(params: {
     alreadyFetchedRuleNames,
     updateSources,
     forceRefetch,
+    frozen,
     logger,
   } = params;
   const parsedFromSource = parseSource(sourceEntry.source);
@@ -2352,6 +2455,7 @@ async function fetchRulesViaGithub(params: {
     localRuleNames,
     alreadyFetchedRuleNames,
     compareLockedIntegrity: !updateSources && !forceRefetch,
+    frozen,
     logger,
   });
   const result = buildRuleLockUpdate({
@@ -2400,9 +2504,13 @@ async function fetchRulesViaGit(params: {
   const lockedRuleNames = locked ? getLockedRuleNames(locked) : [];
   let resolvedRef: string;
   let requestedRef: string | undefined;
-  if (locked && !updateSources) {
+  if (
+    locked &&
+    !updateSources &&
+    lockedRefMatchesDeclared({ locked, declaredRef: sourceEntry.ref })
+  ) {
     resolvedRef = locked.resolvedRef;
-    requestedRef = locked.requestedRef;
+    requestedRef = locked.requestedRef ?? sourceEntry.ref;
     if (requestedRef) validateRef(requestedRef);
   } else {
     ({ requestedRef, resolvedSha: resolvedRef } = await resolveGitSourceRef(sourceEntry));
@@ -2463,6 +2571,7 @@ async function fetchRulesViaGit(params: {
     localRuleNames,
     alreadyFetchedRuleNames,
     compareLockedIntegrity: !updateSources && !forceRefetch,
+    frozen,
     logger,
   });
   const result = buildRuleLockUpdate({
@@ -2549,6 +2658,7 @@ async function fetchRootLevelFallbackSkill(params: {
   semaphore: Semaphore;
   getExecutablePaths: ExecutablePathsLoader;
   fetchedSkills: Record<string, LockedSkill>;
+  frozen: boolean;
   logger: Logger;
 }): Promise<{ handled: boolean; remoteSkillNames: string[] }> {
   const {
@@ -2567,6 +2677,7 @@ async function fetchRootLevelFallbackSkill(params: {
     semaphore,
     getExecutablePaths,
     fetchedSkills,
+    frozen,
     logger,
   } = params;
 
@@ -2616,6 +2727,7 @@ async function fetchRootLevelFallbackSkill(params: {
       locked,
       resolvedSha,
       sourceKey,
+      frozen,
       logger,
     });
     logger.debug(`Fetched skill "${fallbackSkillName}" from ${sourceKey}`);
@@ -2639,6 +2751,7 @@ async function fetchGithubSkillDir(params: {
   client: GitHubClient;
   semaphore: Semaphore;
   getExecutablePaths: ExecutablePathsLoader;
+  frozen: boolean;
   logger: Logger;
 }): Promise<LockedSkill> {
   const {
@@ -2652,6 +2765,7 @@ async function fetchGithubSkillDir(params: {
     client,
     semaphore,
     getExecutablePaths,
+    frozen,
     logger,
   } = params;
 
@@ -2693,6 +2807,7 @@ async function fetchGithubSkillDir(params: {
     locked,
     resolvedSha,
     sourceKey,
+    frozen,
     logger,
   });
 }
@@ -2719,6 +2834,7 @@ async function discoverGithubSkillDirs(params: {
   semaphore: Semaphore;
   getExecutablePaths: ExecutablePathsLoader;
   fetchedSkills: Record<string, LockedSkill>;
+  frozen: boolean;
   logger: Logger;
 }): Promise<
   | { status: "notFound" }
@@ -2745,6 +2861,7 @@ async function discoverGithubSkillDirs(params: {
     semaphore,
     getExecutablePaths,
     fetchedSkills,
+    frozen,
     logger,
   } = params;
 
@@ -2790,6 +2907,7 @@ async function discoverGithubSkillDirs(params: {
         semaphore,
         getExecutablePaths,
         fetchedSkills,
+        frozen,
         logger,
       });
       if (fallback.handled) {
@@ -2918,6 +3036,7 @@ async function fetchSource(params: {
     semaphore,
     getExecutablePaths,
     fetchedSkills,
+    frozen,
     logger,
   });
   if (discovery.status === "notFound") {
@@ -2965,6 +3084,7 @@ async function fetchSource(params: {
       client,
       semaphore,
       getExecutablePaths,
+      frozen,
       logger,
     });
     logger.debug(`Fetched skill "${skillDir.name}" from ${sourceKey}`);
@@ -3019,9 +3139,13 @@ async function fetchSourceViaGit(params: {
 
   let resolvedSha: string;
   let requestedRef: string | undefined;
-  if (locked && !updateSources) {
+  if (
+    locked &&
+    !updateSources &&
+    lockedRefMatchesDeclared({ locked, declaredRef: sourceEntry.ref })
+  ) {
     resolvedSha = locked.resolvedRef;
-    requestedRef = locked.requestedRef;
+    requestedRef = locked.requestedRef ?? sourceEntry.ref;
     // Validate locked ref before passing to git commands
     if (requestedRef) {
       validateRef(requestedRef);
@@ -3103,6 +3227,7 @@ async function fetchSourceViaGit(params: {
       locked,
       resolvedSha,
       sourceKey: url,
+      frozen,
       logger,
     });
   }
@@ -3360,6 +3485,7 @@ async function fetchNpmSkills(params: {
   localSkillNames: Set<string>;
   alreadyFetchedSkillNames: Set<string>;
   resolvedVersion: string;
+  frozen: boolean;
   logger: Logger;
 }): Promise<{
   fetchedSkills: Record<string, LockedSkill>;
@@ -3379,6 +3505,7 @@ async function fetchNpmSkills(params: {
     localSkillNames,
     alreadyFetchedSkillNames,
     resolvedVersion,
+    frozen,
     logger,
   } = params;
   const skillFilter = sourceEntry.skills ?? [];
@@ -3424,6 +3551,7 @@ async function fetchNpmSkills(params: {
       locked: lockedForIntegrityCheck,
       resolvedSha: resolvedVersion,
       sourceKey: packageName,
+      frozen,
       logger,
     });
     logger.debug(`Fetched skill "${skillName}" from ${packageName}`);
@@ -3442,6 +3570,7 @@ async function fetchNpmRules(params: {
   alreadyFetchedRuleNames: Set<string>;
   resolvedVersion: string;
   updateSources: boolean;
+  frozen: boolean;
   logger: Logger;
 }): Promise<{ fetchedRules: Record<string, LockedRule>; resolvedRuleNames: string[] }> {
   if (params.sourceEntry.rules === undefined) {
@@ -3458,6 +3587,7 @@ async function fetchNpmRules(params: {
     alreadyFetchedRuleNames,
     resolvedVersion,
     updateSources,
+    frozen,
     logger,
   } = params;
   const normalizedRulesPath = resolveRulesPath(sourceEntry);
@@ -3489,6 +3619,7 @@ async function fetchNpmRules(params: {
     localRuleNames,
     alreadyFetchedRuleNames,
     compareLockedIntegrity: !updateSources,
+    frozen,
     logger,
   });
   return { fetchedRules, resolvedRuleNames };
@@ -3593,7 +3724,7 @@ async function fetchSourceViaNpm(params: {
   validateNpmPackageName(packageName);
   const registryUrl = sourceEntry.registry ?? DEFAULT_NPM_REGISTRY_URL;
   validateNpmRegistryUrl(registryUrl, { logger });
-  const token = resolveNpmToken({ tokenEnv: sourceEntry.tokenEnv });
+  const token = resolveNpmToken({ tokenEnv: sourceEntry.tokenEnv, registryUrl, logger });
 
   const sourceKey = packageName;
   const locked = getNpmLockedSource(npmLock, sourceKey);
@@ -3665,6 +3796,7 @@ async function fetchSourceViaNpm(params: {
     localSkillNames,
     alreadyFetchedSkillNames,
     resolvedVersion,
+    frozen,
     logger,
   });
 
@@ -3679,6 +3811,7 @@ async function fetchSourceViaNpm(params: {
     alreadyFetchedRuleNames,
     resolvedVersion,
     updateSources,
+    frozen,
     logger,
   });
 

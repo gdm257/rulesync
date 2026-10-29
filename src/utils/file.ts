@@ -89,14 +89,199 @@ export async function assertSweepPathInsideRoot(params: {
   await assertWritablePathInsideRoot({ rootPath, targetPath });
 }
 
-export async function assertTreeContainsNoSymlinks(dirPath: string): Promise<void> {
+/**
+ * Thrown by {@link assertPathResolvesInsideRoot} when a symbolic link leads
+ * the target outside the root, or the target is reached through a dangling
+ * link. Any other error it throws comes from the filesystem itself.
+ */
+export class PathOutsideRootError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "PathOutsideRootError";
+  }
+}
+
+/**
+ * Thrown by {@link assertNoSymlinkBelowRoot} when the target is reached
+ * through a symbolic link below the root, even one that stays inside it. A
+ * subclass of {@link PathOutsideRootError}, so callers that tell refusals from
+ * filesystem errors keep working.
+ */
+export class SymlinkRefusedError extends PathOutsideRootError {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "SymlinkRefusedError";
+  }
+}
+
+/**
+ * Refuse a write or removal target whose real location is outside `rootPath`.
+ *
+ * Unlike {@link assertWritablePathInsideRoot}, a symbolic link on the way is
+ * allowed as long as it resolves inside the root: projects deliberately link a
+ * skill directory to a shared one next to it. What this stops is a link that
+ * leads elsewhere — a cloned repository committing `.rulesync/skills/x ->
+ * ~/.ssh`, say — which a textual check such as {@link checkPathTraversal}
+ * cannot see. The deepest existing ancestor of `targetPath` is resolved, and
+ * an existing target that is itself a link is resolved too.
+ */
+export async function assertPathResolvesInsideRoot(params: {
+  rootPath: string;
+  targetPath: string;
+}): Promise<void> {
+  const { rootPath, targetPath } = params;
+  let realRoot: string;
+  try {
+    realRoot = await realpath(rootPath);
+  } catch (error) {
+    // A root that does not exist yet has nothing inside it, so no link either;
+    // the write will create the whole tree. A dangling link in its place would
+    // send that tree elsewhere, though.
+    if (isFileNotFoundError(error)) {
+      if (await isSymlink(rootPath)) {
+        throw new PathOutsideRootError(
+          `Refusing to write through a dangling symbolic link: ${rootPath}.`,
+          {
+            cause: error,
+          },
+        );
+      }
+      return;
+    }
+    throw error;
+  }
+  let existingPath = resolve(targetPath);
+  while (true) {
+    let realExisting: string;
+    try {
+      realExisting = await realpath(existingPath);
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+        throw error;
+      }
+      // A dangling link has no real path; resolve where it points instead of
+      // skipping past it to its parent.
+      if (await isSymlink(existingPath)) {
+        throw new PathOutsideRootError(
+          `Refusing to write through a dangling symbolic link: ${targetPath}.`,
+          {
+            cause: error,
+          },
+        );
+      }
+      const parentPath = dirname(existingPath);
+      if (parentPath === existingPath) {
+        throw error;
+      }
+      existingPath = parentPath;
+      continue;
+    }
+    if (pathEscapesRoot(relative(realRoot, realExisting))) {
+      throw new PathOutsideRootError(
+        `Path resolves outside ${rootPath} through a symbolic link: ${targetPath}.`,
+      );
+    }
+    return;
+  }
+}
+
+/**
+ * Refuse a write target that lies outside `rootPath`, or that is reached
+ * through a symbolic link anywhere below `rootPath` — the target itself
+ * included. `rootPath` itself may be a link (a project checked out under a
+ * linked directory is fine).
+ *
+ * This is stricter than {@link assertPathResolvesInsideRoot}, which accepts a
+ * link whose real path stays inside the root. That is not enough for files
+ * whose bytes come from a remote source: a cloned repository can commit
+ * `.agents/skills/x/config -> ../../../.git/config`, a link that stays inside
+ * the root while still sending the remote bytes into `.git/`. Every existing
+ * path component between the root and the target is `lstat`ed; once one is
+ * missing, nothing below it exists and the write's `mkdir -p` creates it.
+ */
+export async function assertNoSymlinkBelowRoot(params: {
+  rootPath: string;
+  targetPath: string;
+}): Promise<void> {
+  const { rootPath, targetPath } = params;
+  const relativeTarget = relative(resolve(rootPath), resolve(targetPath));
+  if (relativeTarget === "" || pathEscapesRoot(relativeTarget)) {
+    throw new PathOutsideRootError(`Path is outside ${rootPath}: ${targetPath}.`);
+  }
+  let currentPath = resolve(rootPath);
+  for (const segment of relativeTarget.split(sep)) {
+    currentPath = join(currentPath, segment);
+    let stats: Stats;
+    try {
+      stats = await lstat(currentPath);
+    } catch (error) {
+      if (isFileNotFoundError(error)) {
+        return;
+      }
+      throw error;
+    }
+    if (stats.isSymbolicLink()) {
+      throw new SymlinkRefusedError(
+        `Refusing to follow a symbolic link: ${currentPath} (for ${targetPath}).`,
+      );
+    }
+  }
+}
+
+/**
+ * Remove a stale file below `rootPath` without following any symbolic link.
+ * Every parent component between the root and the target must be a real
+ * directory (as {@link assertNoSymlinkBelowRoot} checks); a target that is
+ * itself a link is unlinked rather than followed, so the link goes and
+ * whatever it points at stays. A missing target is a no-op, and a directory
+ * is refused, since only files are ever recorded as deployed.
+ */
+export async function removeFileWithoutFollowingSymlinks(params: {
+  rootPath: string;
+  targetPath: string;
+}): Promise<void> {
+  const { rootPath, targetPath } = params;
+  const relativeTarget = relative(resolve(rootPath), resolve(targetPath));
+  if (relativeTarget === "" || pathEscapesRoot(relativeTarget)) {
+    throw new PathOutsideRootError(`Path is outside ${rootPath}: ${targetPath}.`);
+  }
+  const parentPath = dirname(resolve(targetPath));
+  if (parentPath !== resolve(rootPath)) {
+    await assertNoSymlinkBelowRoot({ rootPath, targetPath: parentPath });
+  }
+  let stats: Stats;
+  try {
+    stats = await lstat(targetPath);
+  } catch (error) {
+    if (isFileNotFoundError(error)) {
+      return;
+    }
+    throw error;
+  }
+  if (stats.isDirectory()) {
+    throw new Error(`Refusing to remove a directory: ${targetPath}.`);
+  }
+  // `rm` removes a link itself (it `lstat`s first), never what it points at.
+  await rm(targetPath, { force: true });
+}
+
+/**
+ * Refuse a directory tree that holds a symbolic link anywhere inside it.
+ * `operation` names what the caller is about to do, for the message.
+ */
+export async function assertTreeContainsNoSymlinks(
+  dirPath: string,
+  { operation = "write into" }: { operation?: "write into" | "read" } = {},
+): Promise<void> {
   for (const entry of await readdir(dirPath, { withFileTypes: true })) {
     const entryPath = join(dirPath, entry.name);
     if (entry.isSymbolicLink()) {
-      throw new Error(`Refusing to write into a tree containing a symbolic link: ${entryPath}.`);
+      throw new SymlinkRefusedError(
+        `Refusing to ${operation} a tree containing a symbolic link: ${entryPath}.`,
+      );
     }
     if (entry.isDirectory()) {
-      await assertTreeContainsNoSymlinks(entryPath);
+      await assertTreeContainsNoSymlinks(entryPath, { operation });
     }
   }
 }
@@ -291,41 +476,6 @@ export function resolvePath(relativePath: string, outputRoot?: string): string {
   checkPathTraversal({ relativePath, intendedRootDir: outputRoot });
 
   return resolve(outputRoot, relativePath);
-}
-
-/**
- * Creates a path resolver function bound to a specific base directory
- */
-export function createPathResolver(outputRoot?: string) {
-  return (relativePath: string) => resolvePath(relativePath, outputRoot);
-}
-
-/**
- * Safely reads a JSON file with error handling and optional default value
- */
-export async function readJsonFile<T = unknown>(filepath: string, defaultValue?: T): Promise<T> {
-  try {
-    const content = await readFileContent(filepath);
-    const parsed: T = JSON.parse(content);
-    return parsed;
-  } catch (error) {
-    if (defaultValue !== undefined) {
-      return defaultValue;
-    }
-    throw error;
-  }
-}
-
-/**
- * Writes an object to a JSON file with proper formatting
- */
-export async function writeJsonFile(
-  filepath: string,
-  data: unknown,
-  indent: number = 2,
-): Promise<void> {
-  const content = JSON.stringify(data, null, indent);
-  await writeFileContent(filepath, content);
 }
 
 /**
@@ -665,15 +815,6 @@ export async function listDirectoryEntryNames(dir: string): Promise<string[]> {
   }
 }
 
-export async function findFiles(dir: string, extension: string = ".md"): Promise<string[]> {
-  try {
-    const files = await readdir(dir);
-    return files.filter((file) => file.endsWith(extension)).map((file) => join(dir, file));
-  } catch {
-    return [];
-  }
-}
-
 /** How many dot-prefixed segments a path has, used to prefer a named alias over a hidden one. */
 function countHiddenSegments(filePath: string): number {
   return splitPathSegments(filePath).filter(isHiddenPathSegment).length;
@@ -771,6 +912,14 @@ export async function resolvedPathEscapesRoot({
 const MAX_LINK_HOPS = 40;
 
 /**
+ * Whether `error` is the ELOOP a lookup through a link cycle raises. A cycle on
+ * the way means no landing can be judged at all.
+ */
+function isSymbolicLinkLoopError(error: unknown): boolean {
+  return someErrorInChain(error, (candidate) => "code" in candidate && candidate.code === "ELOOP");
+}
+
+/**
  * Whether `error` is the ENOTDIR a lookup through a file raises. On the way to
  * a write it means the same as a missing entry: nothing at or below the path
  * exists, so nothing there can be a link.
@@ -780,14 +929,6 @@ function isNotADirectoryError(error: unknown): boolean {
     error,
     (candidate) => "code" in candidate && candidate.code === "ENOTDIR",
   );
-}
-
-/**
- * Whether `error` is the ELOOP a lookup through a link cycle raises. A cycle on
- * the way means no landing can be judged at all.
- */
-function isSymbolicLinkLoopError(error: unknown): boolean {
-  return someErrorInChain(error, (candidate) => "code" in candidate && candidate.code === "ELOOP");
 }
 
 /**
@@ -1493,11 +1634,6 @@ async function deduplicateRelativePathsByFileIdentity({
   return [...candidatesByFile.entries()]
     .map(([identity, candidates]) => relative(dirPath, chooseRepresentative(candidates, identity)))
     .toSorted();
-}
-
-export async function findRuleFiles(aiRulesDir: string): Promise<string[]> {
-  const rulesDir = join(aiRulesDir, "rules");
-  return findFiles(rulesDir, ".md");
 }
 
 export async function removeDirectory(dirPath: string): Promise<void> {

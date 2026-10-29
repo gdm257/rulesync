@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { dump } from "js-yaml";
 
 import { GOOSE_GLOBAL_DIR, GOOSE_PERMISSIONS_FILE_NAME } from "../../constants/goose-paths.js";
-import type { AiFileParams, ValidationResult } from "../../types/ai-file.js";
+import type { AiFileParams } from "../../types/ai-file.js";
 import type { PermissionAction, PermissionsConfig } from "../../types/permissions.js";
 import { formatError } from "../../utils/error.js";
 import { readFileContentOrNull } from "../../utils/file.js";
@@ -12,6 +12,7 @@ import { isRecord, isStringArray } from "../../utils/type-guards.js";
 import { loadYaml } from "../../utils/yaml.js";
 import { RulesyncPermissions } from "./rulesync-permissions.js";
 import { honorAllToolsOnBash } from "./shell-command-categories.js";
+import { PERMISSION_ACTION_PRIORITY, failSafeCatchAllAction } from "./single-action-collapse.js";
 import {
   ToolPermissions,
   type ToolPermissionsForDeletionParams,
@@ -61,10 +62,6 @@ const ACTION_TO_GOOSE_LIST: Record<PermissionAction, GoosePermissionListKey> = {
   ask: "ask_before",
   deny: "never_allow",
 };
-
-// When two categories map onto the same Goose tool, the stricter action wins
-// (deny > ask > allow), matching import, where `never_allow` is applied last.
-const ACTION_RANK: Record<PermissionAction, number> = { allow: 0, ask: 1, deny: 2 };
 
 const GOOSE_LIST_TO_ACTION: Record<GoosePermissionListKey, PermissionAction> = {
   always_allow: "allow",
@@ -119,10 +116,6 @@ export class GoosePermissions extends ToolPermissions {
       ...params,
       fileContent: params.fileContent ?? "",
     });
-  }
-
-  override isDeletable(): boolean {
-    return false;
   }
 
   /**
@@ -233,10 +226,6 @@ export class GoosePermissions extends ToolPermissions {
     });
   }
 
-  validate(): ValidationResult {
-    return { success: true, error: null };
-  }
-
   static forDeletion({
     outputRoot = process.cwd(),
     relativeDirPath,
@@ -281,34 +270,54 @@ function convertRulesyncToGoosePermissionConfig({
           `Goose permission.yaml lists whole tool names, so the per-pattern "${action}" rule ` +
             `for "${category}" (pattern "${pattern}") cannot be expressed and was skipped.`,
         );
-        continue;
       }
-
-      const previous = assigned.get(toolName);
-      if (previous === action) {
-        continue;
-      }
-      if (previous !== undefined) {
-        const stricter = ACTION_RANK[action] > ACTION_RANK[previous] ? action : previous;
-        logger?.warn(
-          `Goose maps "${category}" onto the "${toolName}" tool, which already has a ` +
-            `conflicting permission ("${previous}"). Keeping the stricter "${stricter}" ` +
-            `(deny > ask > allow).`,
-        );
-        if (stricter === previous) {
-          continue;
-        }
-        // Remove the weaker assignment so the tool is not listed twice.
-        const previousList = lists[ACTION_TO_GOOSE_LIST[previous]];
-        const index = previousList.indexOf(toolName);
-        if (index !== -1) {
-          previousList.splice(index, 1);
-        }
-      }
-
-      lists[ACTION_TO_GOOSE_LIST[action]].push(toolName);
-      assigned.set(toolName, action);
     }
+
+    const { action, downgraded } = failSafeCatchAllAction({
+      rules,
+      allToolsRules: category === "*" ? undefined : config.permission["*"],
+    });
+    if (action === undefined) {
+      continue;
+    }
+    if (downgraded) {
+      logger?.warn(
+        `Goose: "${category}" allows "*", but a narrower deny or ask (in it or in the "*" ` +
+          `category) cannot be expressed in permission.yaml, so the "${toolName}" tool is listed under ` +
+          `ask_before instead of always_allow and will not be auto-approved.`,
+      );
+    }
+
+    const previous = assigned.get(toolName);
+    if (previous === action) {
+      continue;
+    }
+    if (previous !== undefined) {
+      // When two categories map onto the same Goose tool, the stricter action
+      // wins (deny > ask > allow), matching import, where `never_allow` is
+      // applied last.
+      const stricter =
+        PERMISSION_ACTION_PRIORITY[action] > PERMISSION_ACTION_PRIORITY[previous]
+          ? action
+          : previous;
+      logger?.warn(
+        `Goose maps "${category}" onto the "${toolName}" tool, which already has a ` +
+          `conflicting permission ("${previous}"). Keeping the stricter "${stricter}" ` +
+          `(deny > ask > allow).`,
+      );
+      if (stricter === previous) {
+        continue;
+      }
+      // Remove the weaker assignment so the tool is not listed twice.
+      const previousList = lists[ACTION_TO_GOOSE_LIST[previous]];
+      const index = previousList.indexOf(toolName);
+      if (index !== -1) {
+        previousList.splice(index, 1);
+      }
+    }
+
+    lists[ACTION_TO_GOOSE_LIST[action]].push(toolName);
+    assigned.set(toolName, action);
   }
 
   for (const key of GOOSE_PERMISSION_LIST_KEYS) {

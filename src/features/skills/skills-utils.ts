@@ -31,7 +31,7 @@ export const SKILL_DESCRIPTION_MAX_LENGTH = 1024;
 // "Lowercase letters, numbers, and hyphens only", with no leading/trailing
 // hyphen and no consecutive hyphens — all four rules expressed as alphanumeric
 // runs joined by single hyphens.
-export const SKILL_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const SKILL_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
 /**
  * Check a skill `name` against the length and character rules, phrased for the
@@ -164,7 +164,7 @@ export async function getLocalSkillDirNames(sourceTree: string): Promise<Set<str
  * The rulesync skill frontmatter exposes a root-level `disable-model-invocation`
  * default that applies to every tool supporting the flag (claudecode, codebuddy, copilot,
  * copilotcli, crush, cursor, zed, pi, omp, qwencode, vibe, grokcli, factorydroid, dsh, reasonix,
- * commandcode, lettacode, opencode, mimocode). Each tool's own section may override that
+ * commandcode, lettacode, opencode, opencodev1, mimocode, xum). Each tool's own section may override that
  * default with a per-target value. A defined section value (including `false`)
  * always wins over the root default.
  *
@@ -191,7 +191,7 @@ export function resolveDisableModelInvocation({
  * The rulesync skill frontmatter exposes a root-level `user-invocable` default
  * that applies to every tool supporting the flag (claudecode, codebuddy, copilot,
  * copilotcli, crush, cursor, qwencode, vibe, grokcli, factorydroid, dsh, reasonix, commandcode,
- * lettacode). Each tool's own section may override that default with a
+ * lettacode, xum). Each tool's own section may override that default with a
  * per-target value. A defined section value (including `false`) always wins
  * over the root default.
  *

@@ -39,7 +39,7 @@ export type HookType = (typeof HOOK_TYPES)[number];
  * it executes the hook command. The prompt text is written back into JSON,
  * never embedded in generated code, so it is a plain string.
  */
-export const HookConfirmOptionSchema = z.looseObject({
+const HookConfirmOptionSchema = z.looseObject({
   id: z.string(),
   label: z.string(),
   run: z.boolean(),
@@ -192,6 +192,13 @@ export const HookDefinitionSchema = z.looseObject({
   // and wakes Claude on exit code 2 (it implies `async`).
   // https://code.claude.com/docs/en/hooks
   asyncRewake: z.optional(z.boolean()),
+  // Qoder command hooks paired with `asyncRewake`: `rewakeMessage` overrides
+  // the prefix of the system message injected when the hook exits with code 2,
+  // and `rewakeSummary` overrides the one-line summary shown to the user and
+  // the model (Qoder caps it at 300 characters).
+  // https://docs.qoder.com/en/cli/hooks
+  rewakeMessage: z.optional(safeString),
+  rewakeSummary: z.optional(safeString),
   // Claude Code: feed a blocking hook's rejection reason back to the model and
   // continue the turn instead of ending it. Added for `PostToolUse` in 2.1.139.
   // https://code.claude.com/docs/en/hooks
@@ -457,6 +464,46 @@ export const OPENCODE_MATCHER_HOOK_EVENTS: readonly HookEvent[] = [
 ];
 
 /**
+ * Hook events supported by OpenCode V2 (OpenCode 2.x), bridged through a
+ * generated `{ id, setup }` plugin. Only canonical events with a faithful V2
+ * counterpart are listed — see `CANONICAL_TO_OPENCODE_V2_EVENT_NAMES`.
+ *
+ * Left out on purpose: `afterFileEdit` (`file.edited` is a V1-only legacy
+ * event that OpenCode 2.x no longer publishes), `fileChanged`, `notification`
+ * (no TUI toast event reaches plugins) and `userPromptExpansion` (the V2
+ * command domain exposes no hook).
+ *
+ * @see https://opencode.ai/v2/docs/build/plugins/
+ */
+export const OPENCODE_V2_HOOK_EVENTS: readonly HookEvent[] = [
+  "sessionStart",
+  "sessionDelete",
+  "preToolUse",
+  "postToolUse",
+  "postToolUseFailure",
+  "beforeShellExecution",
+  "afterShellExecution",
+  "beforeSubmitPrompt",
+  "preModelInvocation",
+  "preCompact",
+  "postCompact",
+  "stop",
+  "afterError",
+  "permissionRequest",
+  "permissionDenied",
+];
+
+/**
+ * OpenCode V2 events whose generated handler can honor a `matcher`: the tool
+ * hooks, tested against the tool name (`event.tool`).
+ */
+export const OPENCODE_V2_MATCHER_HOOK_EVENTS: readonly HookEvent[] = [
+  "preToolUse",
+  "postToolUse",
+  "postToolUseFailure",
+];
+
+/**
  * Hook events supported by Pi Coding Agent, bridged through a generated
  * TypeScript extension (Pi has no static hook config file; its extension API
  * exposes lifecycle events instead).
@@ -622,6 +669,42 @@ export const COPILOT_HOOK_EVENTS: readonly HookEvent[] = [
 ];
 
 /**
+ * The {@link COPILOT_HOOK_EVENTS} whose hook entries honor an optional
+ * `matcher` regex. The hooks reference documents matcher filtering on
+ * `preToolUse` / `postToolUse` / `permissionRequest` (tool name), `preCompact`
+ * (trigger) and `subagentStart` (agent name), plus `notification`; the last
+ * two are not authorable for `copilot`, so they are not listed here. VS Code's
+ * migration guide confirms the Copilot harness "applies documented matcher
+ * rules" (only the legacy Local harness ignores them).
+ *
+ * @see https://docs.github.com/en/copilot/reference/hooks-reference
+ * @see https://code.visualstudio.com/docs/agent-customization/migrate-customizations
+ */
+export const COPILOT_MATCHER_HOOK_EVENTS: readonly HookEvent[] = [
+  "preToolUse",
+  "postToolUse",
+  "preCompact",
+  "subagentStart",
+];
+
+/**
+ * The {@link COPILOTCLI_HOOK_EVENTS} whose hook entries honor an optional
+ * `matcher` regex: the shared {@link COPILOT_MATCHER_HOOK_EVENTS} plus the two
+ * CLI-only events, `permissionRequest` (tool name) and `notification`
+ * (notification type).
+ *
+ * Confirmed by the upstream changelog: v1.0.36 (2026-04-24, `preToolUse.matcher`
+ * honored) and v1.0.63 (2026-06-15, "PostToolUse hook matchers (e.g.
+ * `Edit|Write`) are now honored instead of silently dropped").
+ * @see https://docs.github.com/en/copilot/reference/hooks-reference
+ */
+export const COPILOTCLI_MATCHER_HOOK_EVENTS: readonly HookEvent[] = [
+  ...COPILOT_MATCHER_HOOK_EVENTS,
+  "permissionRequest",
+  "notification",
+];
+
+/**
  * Hook events supported by the GitHub Copilot CLI (`copilotcli-hooks.ts`).
  *
  * The CLI documents a wider event surface than the shared cloud-agent set, so
@@ -727,6 +810,14 @@ export const CODEXCLI_HOOK_EVENTS: readonly HookEvent[] = [
   "subagentStop",
   "preCompact",
   "postCompact",
+  // Codex's `PreModelRequest` / `PostModelRequest` (shipped in rust-v0.164.0,
+  // PR #55144) fire around every model request attempt, retries and subagent
+  // requests included. They are observation-only: hook output cannot block the
+  // request or change the model context. Codex ignores any `matcher` on them,
+  // as on `Stop` and `UserPromptSubmit`, so they are forwarded as authored.
+  // https://github.com/openai/codex/blob/rust-v0.164.0/codex-rs/hooks/src/events/common.rs
+  "preModelInvocation",
+  "postModelInvocation",
 ];
 
 /**
@@ -796,12 +887,15 @@ export const KIRO_IDE_HOOK_EVENTS: readonly HookEvent[] = [
 /**
  * Hook events supported by Google Antigravity (both the IDE and the CLI).
  *
- * Antigravity exposes a Claude-style hooks surface covering the five
- * tool/model/turn lifecycle events it documents: `PreToolUse`, `PostToolUse`,
- * `PreInvocation`, `PostInvocation`, and `Stop`. The model-invocation events
- * (`PreInvocation`/`PostInvocation`) and `Stop` are matcher-less handler lists.
+ * Antigravity exposes a Claude-style hooks surface covering the six
+ * session/tool/model/turn lifecycle events it documents: `SessionStart`,
+ * `PreToolUse`, `PostToolUse`, `PreInvocation`, `PostInvocation`, and `Stop`.
+ * `SessionStart`, the model-invocation events (`PreInvocation`/`PostInvocation`)
+ * and `Stop` are matcher-less handler lists.
+ * https://antigravity.google/docs/hooks
  */
 export const ANTIGRAVITY_HOOK_EVENTS: readonly HookEvent[] = [
+  "sessionStart",
   "preToolUse",
   "postToolUse",
   "preModelInvocation",
@@ -832,21 +926,28 @@ export const AUGMENTCODE_HOOK_EVENTS: readonly HookEvent[] = [
  * Hook events supported by Mistral Vibe (mistral-vibe).
  *
  * Vibe exposes three hook events in `.vibe/hooks.toml`: `pre_tool` ←
- * `preToolUse`, `post_tool` ← `postToolUse`, and `post_agent` ← `stop` (fires
- * after every assistant turn that ends without pending tool calls — the closest
- * canonical equivalent to a "turn end"/"stop" event, matching how
- * codexcli/copilot map their stop events). Only the tool events
- * (`pre_tool`/`post_tool`) carry the `match` tool-name matcher (fnmatch glob or
- * `re:` regex) and the `strict` flag; `post_agent` carries neither. Only
- * `type: "command"` hooks are relevant.
+ * `preToolUse`, `post_tool` ← `postToolUse`, and `post_agent` ← `stop` /
+ * `subagentStop`. `post_agent` fires after every assistant turn that ends
+ * without pending tool calls, for the main agent and (since v3.0.2) for every
+ * subagent. v3.0.3 lets a `post_agent` hook take a `match` on the agent that
+ * finished its turn: the reserved alias `main` selects the main agent, so
+ * canonical `stop` becomes `post_agent` with `match = "main"`, and a canonical
+ * `subagentStop` with a matcher becomes `post_agent` with that agent name as
+ * `match`. Only the tool events (`pre_tool`/`post_tool`) carry the `strict`
+ * flag. Only `type: "command"` hooks are relevant.
  *
  * v2.21.0 graduated hooks from experimental and renamed all three types
  * (`before_tool` → `pre_tool`, `after_tool` → `post_tool`, `post_agent_turn` →
  * `post_agent`). `HookType` is a strict enum, so an entry using an old name is
  * rejected outright and reported as a `HookConfigIssue`.
- * @see https://github.com/mistralai/mistral-vibe/blob/main/README.md
+ * @see https://github.com/mistralai/mistral-vibe/blob/v3.0.3/README.md
  */
-export const VIBE_HOOK_EVENTS: readonly HookEvent[] = ["preToolUse", "postToolUse", "stop"];
+export const VIBE_HOOK_EVENTS: readonly HookEvent[] = [
+  "preToolUse",
+  "postToolUse",
+  "stop",
+  "subagentStop",
+];
 
 /**
  * Hook events supported by Codewhale.
@@ -901,6 +1002,14 @@ export const POOL_HOOK_EVENTS: readonly HookEvent[] = [
   "stop",
 ];
 
+/**
+ * Invert a canonical-to-tool event name map into the tool-to-canonical map
+ * the importers read.
+ */
+function invertEventNames(map: Readonly<Record<string, string>>): Record<string, string> {
+  return Object.fromEntries(Object.entries(map).map(([canonical, tool]) => [tool, canonical]));
+}
+
 export const CANONICAL_TO_POOL_EVENT_NAMES: Record<string, string> = {
   preToolUse: "PreToolUse",
   postToolUse: "PostToolUse",
@@ -910,8 +1019,8 @@ export const CANONICAL_TO_POOL_EVENT_NAMES: Record<string, string> = {
   stop: "Stop",
 };
 
-export const POOL_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_POOL_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const POOL_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_POOL_EVENT_NAMES,
 );
 
 /**
@@ -1154,11 +1263,8 @@ export const KIMI_CODE_NATIVE_HOOK_EVENTS = [
   "SessionHeartbeat",
 ] as const;
 
-export const KIMI_CODE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_KIMI_CODE_EVENT_NAMES).map(([canonical, kimiCode]) => [
-    kimiCode,
-    canonical,
-  ]),
+export const KIMI_CODE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_KIMI_CODE_EVENT_NAMES,
 );
 
 /**
@@ -1205,8 +1311,8 @@ export const CANONICAL_TO_ZCODE_EVENT_NAMES: Record<string, string> = {
   stop: "Stop",
 };
 
-export const ZCODE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_ZCODE_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const ZCODE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_ZCODE_EVENT_NAMES,
 );
 
 /**
@@ -1242,8 +1348,8 @@ export const CANONICAL_TO_BOB_EVENT_NAMES: Record<string, string> = {
   stop: "Stop",
 };
 
-export const BOB_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_BOB_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const BOB_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_BOB_EVENT_NAMES,
 );
 
 /**
@@ -1286,8 +1392,8 @@ export const CANONICAL_TO_TABNINE_EVENT_NAMES: Record<string, string> = {
   notification: "Notification",
 };
 
-export const TABNINE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_TABNINE_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const TABNINE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_TABNINE_EVENT_NAMES,
 );
 
 /**
@@ -1330,8 +1436,8 @@ export const CANONICAL_TO_CORTEXCODE_EVENT_NAMES: Record<string, string> = {
   setup: "Setup",
 };
 
-export const CORTEXCODE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_CORTEXCODE_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const CORTEXCODE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_CORTEXCODE_EVENT_NAMES,
 );
 
 /**
@@ -1439,8 +1545,8 @@ export const CANONICAL_TO_CODEBUDDY_EVENT_NAMES: Record<string, string> = {
   userPromptExpansion: "UserPromptExpansion",
 };
 
-export const CODEBUDDY_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_CODEBUDDY_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const CODEBUDDY_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_CODEBUDDY_EVENT_NAMES,
 );
 
 /**
@@ -1517,8 +1623,8 @@ export const CANONICAL_TO_QODER_EVENT_NAMES: Record<string, string> = {
   setup: "Setup",
 };
 
-export const QODER_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_QODER_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const QODER_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_QODER_EVENT_NAMES,
 );
 
 /**
@@ -1546,8 +1652,8 @@ export const CANONICAL_TO_COMMANDCODE_EVENT_NAMES: Record<string, string> = {
   sessionStart: "SessionStart",
 };
 
-export const COMMANDCODE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_COMMANDCODE_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const COMMANDCODE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_COMMANDCODE_EVENT_NAMES,
 );
 
 /**
@@ -1590,8 +1696,8 @@ export const CANONICAL_TO_LETTACODE_EVENT_NAMES: Record<string, string> = {
   preCompact: "PreCompact",
 };
 
-export const LETTACODE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_LETTACODE_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const LETTACODE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_LETTACODE_EVENT_NAMES,
 );
 
 /**
@@ -1648,15 +1754,15 @@ export const CANONICAL_TO_CONTINUE_EVENT_NAMES: Record<string, string> = {
   worktreeRemove: "WorktreeRemove",
 };
 
-export const CONTINUE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_CONTINUE_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const CONTINUE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_CONTINUE_EVENT_NAMES,
 );
 
 /**
  * Hook events supported by Hermes Agent's native Shell Hooks system.
  *
- * Hermes validates hook events against a fixed `VALID_HOOKS` set — 44 entries as
- * of v0.21.6 (tag `v0.21.6`); see {@link HERMESAGENT_NATIVE_HOOK_EVENTS} for the
+ * Hermes validates hook events against a fixed `VALID_HOOKS` set — 46 entries as
+ * of v0.22.3 (tag `v0.22.3`); see {@link HERMESAGENT_NATIVE_HOOK_EVENTS} for the
  * full list. Only the events with a clean 1:1 canonical equivalent are mapped
  * here. All other native events round-trip through `hermesagent.hooks`.
  * @see https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/features/hooks.md
@@ -1681,15 +1787,16 @@ export const HERMESAGENT_HOOK_EVENTS: readonly HookEvent[] = [
  * observers, `gateway_platform_event` and `transform_api_error_classification`.
  * Shell hooks are gated on the same set.
  *
- * Verified against the tag `v0.21.6`: `VALID_HOOKS` holds 44 entries, grown
+ * Verified against the tag `v0.22.3`: `VALID_HOOKS` holds 46 entries, grown
  * from 23 at `v2026.8.3` (v0.20.0) and 37 at `v2026.8.16` (v0.20.2) — v0.21
  * added `agent_loop_stopped` and `on_room_member_activity`, v0.21.5 added
- * `pre_auxiliary_call` and `post_auxiliary_call`, and v0.21.6 added
+ * `pre_auxiliary_call` and `post_auxiliary_call`, v0.21.6 added
  * `post_gateway_admission`, `on_human_input_request` and
- * `on_human_input_resolved`. This list holds 43 of them — see
+ * `on_human_input_resolved`, and v0.22.3 added `on_session_delete` and
+ * `post_compaction`. This list holds 45 of them — see
  * {@link HERMESAGENT_SHELL_UNSUPPORTED_HOOK_EVENTS} for the exclusion.
  *
- * @see https://github.com/NousResearch/hermes-agent/blob/v0.21.6/hermes_cli/plugins.py
+ * @see https://github.com/NousResearch/hermes-agent/blob/v0.22.3/hermes_cli/plugins.py
  */
 export const HERMESAGENT_NATIVE_HOOK_EVENTS = [
   "pre_tool_call",
@@ -1713,6 +1820,7 @@ export const HERMESAGENT_NATIVE_HOOK_EVENTS = [
   "on_session_end",
   "on_session_finalize",
   "on_session_reset",
+  "on_session_delete",
   "on_skill_lifecycle",
   "subagent_start",
   "subagent_stop",
@@ -1735,6 +1843,7 @@ export const HERMESAGENT_NATIVE_HOOK_EVENTS = [
   "on_kanban_dispatch_tick",
   "gateway_platform_event",
   "pre_command",
+  "post_compaction",
 ] as const;
 
 /**
@@ -1747,8 +1856,8 @@ export const HERMESAGENT_NATIVE_HOOK_EVENTS = [
  * rulesync only ever writes shell hooks, so these are excluded from
  * {@link HERMESAGENT_NATIVE_HOOK_EVENTS} and warned about with their own message.
  *
- * @see https://github.com/NousResearch/hermes-agent/blob/v0.21.6/hermes_cli/plugins.py — `SHELL_UNSUPPORTED_HOOKS`
- * @see https://github.com/NousResearch/hermes-agent/blob/v0.21.6/agent/shell_hooks.py — `_parse_hooks_block`
+ * @see https://github.com/NousResearch/hermes-agent/blob/v0.22.3/hermes_cli/plugins.py — `SHELL_UNSUPPORTED_HOOKS`
+ * @see https://github.com/NousResearch/hermes-agent/blob/v0.22.3/agent/shell_hooks.py — `_parse_hooks_block`
  */
 export const HERMESAGENT_SHELL_UNSUPPORTED_HOOK_EVENTS = [
   "transform_api_error_classification",
@@ -1772,8 +1881,8 @@ export const CANONICAL_TO_HERMESAGENT_EVENT_NAMES: Record<string, string> = {
 /**
  * Map Hermes Agent's native `VALID_HOOKS` keys back to canonical camelCase.
  */
-export const HERMESAGENT_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_HERMESAGENT_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const HERMESAGENT_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_HERMESAGENT_EVENT_NAMES,
 );
 
 const hooksRecordSchema = z.record(z.string(), z.array(HookDefinitionSchema));
@@ -1822,6 +1931,7 @@ export const HooksConfigSchema = z.looseObject({
     }),
   ),
   opencode: z.optional(z.looseObject({ hooks: z.optional(hooksRecordSchema) })),
+  opencodev1: z.optional(z.looseObject({ hooks: z.optional(hooksRecordSchema) })),
   kilo: z.optional(z.looseObject({ hooks: z.optional(hooksRecordSchema) })),
   mimocode: z.optional(z.looseObject({ hooks: z.optional(hooksRecordSchema) })),
   pi: z.optional(z.looseObject({ hooks: z.optional(hooksRecordSchema) })),
@@ -1916,8 +2026,8 @@ export const CANONICAL_TO_CLAUDE_EVENT_NAMES: Record<string, string> = {
 /**
  * Map Claude PascalCase event names to canonical camelCase.
  */
-export const CLAUDE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_CLAUDE_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const CLAUDE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_CLAUDE_EVENT_NAMES,
 );
 
 /**
@@ -1950,7 +2060,7 @@ export const CANONICAL_TO_DEVIN_EVENT_NAMES: Record<string, string> = {
  * (CLI v3000.11.92) is accepted on import as an alias of `PostCompaction`.
  */
 export const DEVIN_TO_CANONICAL_EVENT_NAMES: Record<string, string> = {
-  ...Object.fromEntries(Object.entries(CANONICAL_TO_DEVIN_EVENT_NAMES).map(([k, v]) => [v, k])),
+  ...invertEventNames(CANONICAL_TO_DEVIN_EVENT_NAMES),
   PostCompact: "postCompact",
 };
 
@@ -1971,16 +2081,17 @@ export const CANONICAL_TO_AUGMENTCODE_EVENT_NAMES: Record<string, string> = {
 /**
  * Map AugmentCode PascalCase event names to canonical camelCase.
  */
-export const AUGMENTCODE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_AUGMENTCODE_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const AUGMENTCODE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_AUGMENTCODE_EVENT_NAMES,
 );
 
 /**
  * Map canonical camelCase event names to Antigravity PascalCase.
- * Antigravity uses the same PascalCase names as Claude for its tool/turn events,
+ * Antigravity uses the same PascalCase names as Claude for its session/tool/turn events,
  * plus `PreInvocation`/`PostInvocation` for the model-invocation lifecycle.
  */
 export const CANONICAL_TO_ANTIGRAVITY_EVENT_NAMES: Record<string, string> = {
+  sessionStart: "SessionStart",
   preToolUse: "PreToolUse",
   postToolUse: "PostToolUse",
   preModelInvocation: "PreInvocation",
@@ -1991,8 +2102,8 @@ export const CANONICAL_TO_ANTIGRAVITY_EVENT_NAMES: Record<string, string> = {
 /**
  * Map Antigravity PascalCase event names to canonical camelCase.
  */
-export const ANTIGRAVITY_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_ANTIGRAVITY_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const ANTIGRAVITY_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_ANTIGRAVITY_EVENT_NAMES,
 );
 
 /**
@@ -2026,8 +2137,8 @@ export const CANONICAL_TO_CURSOR_EVENT_NAMES: Record<string, string> = {
 /**
  * Map Cursor camelCase event names to canonical camelCase.
  */
-export const CURSOR_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_CURSOR_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const CURSOR_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_CURSOR_EVENT_NAMES,
 );
 
 /**
@@ -2048,8 +2159,8 @@ export const CANONICAL_TO_FACTORYDROID_EVENT_NAMES: Record<string, string> = {
 /**
  * Map Factory Droid PascalCase event names to canonical camelCase.
  */
-export const FACTORYDROID_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_FACTORYDROID_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const FACTORYDROID_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_FACTORYDROID_EVENT_NAMES,
 );
 
 /**
@@ -2095,6 +2206,40 @@ export const CANONICAL_TO_OPENCODE_EVENT_NAMES: Record<string, string> = {
  */
 export const CANONICAL_TO_KILO_EVENT_NAMES: Record<string, string> =
   CANONICAL_TO_OPENCODE_EVENT_NAMES;
+
+/**
+ * Map canonical camelCase event names to OpenCode V2 plugin hook points, as
+ * `<domain>:<name>`:
+ * - `tool:` / `session:` — a `ctx.<domain>.hook(name, ...)` registration;
+ * - `event:` — a public event type delivered by `ctx.event.subscribe()`.
+ *
+ * The shell events reuse the tool hooks gated on the `shell` tool (V1 named it
+ * `bash`), and `postToolUse` / `postToolUseFailure` split `execute.after` by
+ * its `status`; see `opencode-v2-plugin-generator.ts`. `stop` maps to
+ * `session.execution.succeeded` because V2 deprecated `session.idle` and no
+ * longer publishes it.
+ *
+ * @see https://opencode.ai/v2/docs/build/plugins/
+ */
+export const CANONICAL_TO_OPENCODE_V2_EVENT_NAMES: Record<string, string> = {
+  sessionStart: "event:session.created",
+  sessionDelete: "event:session.deleted",
+  preToolUse: "tool:execute.before",
+  postToolUse: "tool:execute.after",
+  postToolUseFailure: "tool:execute.after",
+  beforeShellExecution: "tool:execute.before",
+  afterShellExecution: "tool:execute.after",
+  beforeSubmitPrompt: "session:prompt",
+  // Fires before every agent-loop model call (not compaction or title calls).
+  preModelInvocation: "session:context",
+  preCompact: "session:compaction",
+  postCompact: "event:session.compaction.ended",
+  stop: "event:session.execution.succeeded",
+  afterError: "event:session.execution.failed",
+  permissionRequest: "event:permission.asked",
+  // `permission.replied` fires for every reply; the handler gates on `reject`.
+  permissionDenied: "event:permission.replied",
+};
 
 /**
  * Map canonical camelCase event names to Pi Coding Agent extension event
@@ -2232,8 +2377,8 @@ export const CANONICAL_TO_COPILOT_EVENT_NAMES: Record<string, string> = {
 /**
  * Map Copilot camelCase event names to canonical camelCase.
  */
-export const COPILOT_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_COPILOT_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const COPILOT_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_COPILOT_EVENT_NAMES,
 );
 
 /**
@@ -2264,8 +2409,8 @@ export const CANONICAL_TO_COPILOTCLI_EVENT_NAMES: Record<string, string> = {
 };
 
 /** Map GitHub Copilot CLI event names back to canonical camelCase. */
-export const COPILOTCLI_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_COPILOTCLI_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const COPILOTCLI_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_COPILOTCLI_EVENT_NAMES,
 );
 
 /**
@@ -2284,13 +2429,15 @@ export const CANONICAL_TO_CODEXCLI_EVENT_NAMES: Record<string, string> = {
   subagentStop: "SubagentStop",
   preCompact: "PreCompact",
   postCompact: "PostCompact",
+  preModelInvocation: "PreModelRequest",
+  postModelInvocation: "PostModelRequest",
 };
 
 /**
  * Map Codex CLI PascalCase event names to canonical camelCase.
  */
-export const CODEXCLI_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_CODEXCLI_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const CODEXCLI_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_CODEXCLI_EVENT_NAMES,
 );
 
 /**
@@ -2313,8 +2460,8 @@ export const CANONICAL_TO_GOOSE_EVENT_NAMES: Record<string, string> = {
 /**
  * Map Goose PascalCase event names to canonical camelCase.
  */
-export const GOOSE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_GOOSE_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const GOOSE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_GOOSE_EVENT_NAMES,
 );
 
 /**
@@ -2352,8 +2499,8 @@ export const CANONICAL_TO_DEEPAGENTS_EVENT_NAMES: Record<string, string> = {
 /**
  * Map deepagents-cli `HookEvent` values to canonical camelCase.
  */
-export const DEEPAGENTS_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_DEEPAGENTS_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const DEEPAGENTS_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_DEEPAGENTS_EVENT_NAMES,
 );
 
 /**
@@ -2436,8 +2583,8 @@ export const KIRO_LEGACY_TO_KIRO_IDE_TRIGGER_NAMES: Record<string, string> = {
 /**
  * Map Kiro CLI camelCase event names to canonical camelCase.
  */
-export const KIRO_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_KIRO_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const KIRO_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_KIRO_EVENT_NAMES,
 );
 
 /**
@@ -2459,8 +2606,8 @@ export const CANONICAL_TO_KIRO_IDE_EVENT_NAMES: Record<string, string> = {
 /**
  * Map Kiro IDE PascalCase trigger names to canonical camelCase.
  */
-export const KIRO_IDE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_KIRO_IDE_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const KIRO_IDE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_KIRO_IDE_EVENT_NAMES,
 );
 
 /**
@@ -2475,8 +2622,8 @@ export const CANONICAL_TO_GITLABDUO_EVENT_NAMES: Record<string, string> = {
 /**
  * Map GitLab Duo CLI PascalCase event names to canonical camelCase.
  */
-export const GITLABDUO_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_GITLABDUO_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const GITLABDUO_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_GITLABDUO_EVENT_NAMES,
 );
 
 /**
@@ -2496,16 +2643,17 @@ export const CANONICAL_TO_JUNIE_EVENT_NAMES: Record<string, string> = {
 /**
  * Map Junie PascalCase event names to canonical camelCase.
  */
-export const JUNIE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_JUNIE_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const JUNIE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_JUNIE_EVENT_NAMES,
 );
 
 /**
  * Map canonical camelCase event names to Mistral Vibe snake_case.
  *
- * Vibe documents three hook events. The canonical `stop` event maps to Vibe's
- * `post_agent` (fires after every assistant turn ending without pending tool
- * calls) — the closest documented "turn end"/"stop" equivalent.
+ * Vibe documents three hook events. The canonical `stop` and `subagentStop`
+ * events both map to Vibe's `post_agent` (fires after every assistant turn
+ * ending without pending tool calls); the adapter tells them apart with the
+ * hook's `match` on the agent name (`main` for the main agent).
  *
  * These are the v2.21.0 names; the pre-2.21.0 spellings (`before_tool`,
  * `after_tool`, `post_agent_turn`) are rejected by Vibe's strict `HookType`
@@ -2516,6 +2664,7 @@ export const CANONICAL_TO_VIBE_EVENT_NAMES: Record<string, string> = {
   preToolUse: "pre_tool",
   postToolUse: "post_tool",
   stop: "post_agent",
+  subagentStop: "post_agent",
 };
 
 /**
@@ -2528,7 +2677,10 @@ export const CANONICAL_TO_VIBE_EVENT_NAMES: Record<string, string> = {
  * into a tool override block and lose the event.
  */
 export const VIBE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = {
-  ...Object.fromEntries(Object.entries(CANONICAL_TO_VIBE_EVENT_NAMES).map(([k, v]) => [v, k])),
+  ...invertEventNames(CANONICAL_TO_VIBE_EVENT_NAMES),
+  // `post_agent` is shared by `stop` and `subagentStop`; the adapter picks
+  // `subagentStop` from a non-`main` `match`, so the default is `stop`.
+  post_agent: "stop",
   before_tool: "preToolUse",
   after_tool: "postToolUse",
   post_agent_turn: "stop",
@@ -2556,8 +2708,8 @@ export const CANONICAL_TO_CODEWHALE_EVENT_NAMES: Record<string, string> = {
 };
 
 /** Map Codewhale snake_case event names to canonical camelCase. */
-export const CODEWHALE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_CODEWHALE_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const CODEWHALE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_CODEWHALE_EVENT_NAMES,
 );
 
 /**
@@ -2569,8 +2721,8 @@ export const CANONICAL_TO_CRUSH_EVENT_NAMES: Record<string, string> = {
   preToolUse: "PreToolUse",
 };
 
-export const CRUSH_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_CRUSH_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const CRUSH_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_CRUSH_EVENT_NAMES,
 );
 
 /**
@@ -2608,8 +2760,8 @@ export const CANONICAL_TO_QWENCODE_EVENT_NAMES: Record<string, string> = {
 /**
  * Map Qwen Code PascalCase event names to canonical camelCase.
  */
-export const QWENCODE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_QWENCODE_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const QWENCODE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_QWENCODE_EVENT_NAMES,
 );
 
 /**
@@ -2637,8 +2789,8 @@ export const CANONICAL_TO_REASONIX_EVENT_NAMES: Record<string, string> = {
 /**
  * Map Reasonix PascalCase event names to canonical camelCase.
  */
-export const REASONIX_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_REASONIX_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const REASONIX_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_REASONIX_EVENT_NAMES,
 );
 
 /**
@@ -2668,6 +2820,6 @@ export const CANONICAL_TO_GROKCLI_EVENT_NAMES: Record<string, string> = {
 /**
  * Map Grok CLI PascalCase event names to canonical camelCase.
  */
-export const GROKCLI_TO_CANONICAL_EVENT_NAMES: Record<string, string> = Object.fromEntries(
-  Object.entries(CANONICAL_TO_GROKCLI_EVENT_NAMES).map(([k, v]) => [v, k]),
+export const GROKCLI_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertEventNames(
+  CANONICAL_TO_GROKCLI_EVENT_NAMES,
 );

@@ -9,17 +9,21 @@ import {
   REASONIX_PROJECT_PERMISSIONS_FILE_NAME,
 } from "../../constants/reasonix-paths.js";
 import type { AiFileParams, ValidationResult } from "../../types/ai-file.js";
-import type { PermissionAction, PermissionsConfig } from "../../types/permissions.js";
+import type {
+  PermissionAction,
+  PermissionsConfig,
+  ReasonixPermissionsOverride,
+} from "../../types/permissions.js";
 import { formatError } from "../../utils/error.js";
 import { readFileContentOrNull, toPosixPath } from "../../utils/file.js";
-import type { Logger } from "../../utils/logger.js";
+import { type Logger, warnWithFallback } from "../../utils/logger.js";
 import { quoteValueForWarning } from "../../utils/quote-value.js";
-import { isRecord } from "../../utils/type-guards.js";
+import { isRecord, toStringArray } from "../../utils/type-guards.js";
 import {
   REASONIX_LEGACY_READ_TOOL_NAME,
   REASONIX_READ_TOOL_NAME,
-  toReasonixStringArray as toStringArray,
   toReasonixTable as toPermissionsTable,
+  warnIfReasonixNestedProjectConfigShadowed,
 } from "../shared/reasonix-config-table.js";
 import { applySharedConfigPatch, sharedConfigFileKey } from "../shared/shared-config-gateway.js";
 import { RulesyncPermissions } from "./rulesync-permissions.js";
@@ -34,6 +38,7 @@ import {
   type TrustAffectingSandboxPath,
   warnOnTrustAffectingEntries,
 } from "./sandbox-trust.js";
+import { buildToolPatternEntry, parseToolPatternEntry } from "./tool-pattern-entry.js";
 import {
   ToolPermissions,
   type ToolPermissionsForDeletionParams,
@@ -130,35 +135,6 @@ function isReasonixExactCommandEntry(entry: string): boolean {
   return parenIndex === -1 || eqIndex < parenIndex;
 }
 
-/**
- * Parse a Reasonix permission entry like "Bash(npm run *)" into tool name and pattern.
- * If no parentheses, returns the tool name with "*" as the pattern.
- */
-function parseReasonixPermissionEntry(entry: string): { toolName: string; pattern: string } {
-  const parenIndex = entry.indexOf("(");
-  if (parenIndex === -1) {
-    return { toolName: entry, pattern: "*" };
-  }
-  const toolName = entry.slice(0, parenIndex);
-  // Verify closing parenthesis exists at the end before extracting the pattern
-  if (!entry.endsWith(")")) {
-    return { toolName, pattern: "*" };
-  }
-  const pattern = entry.slice(parenIndex + 1, -1);
-  return { toolName, pattern: pattern || "*" };
-}
-
-/**
- * Build a Reasonix permission entry like "Bash(npm run *)".
- * If the pattern is "*", returns just the tool name.
- */
-function buildReasonixPermissionEntry(toolName: string, pattern: string): string {
-  if (pattern === "*") {
-    return toolName;
-  }
-  return `${toolName}(${pattern})`;
-}
-
 type ReasonixConfig = Record<string, unknown>;
 
 type ReasonixPermissionsTable = Record<string, unknown> & {
@@ -173,6 +149,9 @@ const REASONIX_TOOL_LABEL = "Reasonix";
 
 /** The `[permissions]` key the override's `allowDynamicBash` writes and reads. */
 const REASONIX_ALLOW_DYNAMIC_BASH_KEY = "allow_dynamic_bash";
+
+/** The `[permissions]` key the override's `askOnExternalOrigin` writes and reads. */
+const REASONIX_ASK_ON_EXTERNAL_ORIGIN_KEY = "ask_on_external_origin";
 
 /**
  * `[sandbox]` keys whose authored value loosens the enforcement layer beneath
@@ -465,6 +444,114 @@ function applyPermissionsMode({
   ];
 }
 
+/**
+ * Writes the override's `askOnExternalOrigin` into `[permissions]`. Reasonix
+ * honors the key only in the user config (`narrowPermissions` in
+ * `project_scope.go`), so a project-scope generate skips it with a warning and
+ * leaves whatever the file had. Turning it on only adds prompts, so that is
+ * quiet; turning off a value the file had on is reported, since Auto and YOLO
+ * then run calls that repeat text from a web page or tool result without asking.
+ * As with `applyAllowDynamicBash`, only a literal `true` counts as quiet, so a
+ * value a `--no-validate` run let through is never written in silence.
+ *
+ * @see https://github.com/esengine/DeepSeek-Reasonix/blob/studio-v2.47.1/docs/GUIDE.md
+ */
+function applyAskOnExternalOrigin({
+  permissions,
+  override,
+  global,
+  relativeFilePath,
+  logger,
+}: {
+  permissions: ReasonixPermissionsTable;
+  override: ReasonixPermissionsOverride | undefined;
+  global: boolean;
+  relativeFilePath: string;
+  logger?: Logger;
+}): TrustAffectingEntry[] {
+  const authored = override?.askOnExternalOrigin;
+  if (authored === undefined) return [];
+  if (!global) {
+    logger?.warn(
+      `Reasonix permissions: skipping reasonix.askOnExternalOrigin for the project-scoped ` +
+        `${relativeFilePath}; Reasonix honors [permissions] ask_on_external_origin only in the ` +
+        "user config and ignores a project value, so generate it with --global instead.",
+    );
+    return [];
+  }
+  const previous = permissions[REASONIX_ASK_ON_EXTERNAL_ORIGIN_KEY];
+  permissions[REASONIX_ASK_ON_EXTERNAL_ORIGIN_KEY] = authored;
+  if (authored === true || (previous !== true && authored === false)) return [];
+  return [
+    {
+      label: `permissions.${REASONIX_ASK_ON_EXTERNAL_ORIGIN_KEY}`,
+      reason:
+        "lets Auto and YOLO run a call that repeats text from a web page or tool result " +
+        "without asking first",
+    },
+  ];
+}
+
+/**
+ * The `tools` patch entry — the `[tools]` table with the override's `disabled`
+ * list laid over it, or nothing when the override does not author one — and the
+ * trust rows it carries. Adding a name only removes a tool, and a project file
+ * can only add to the user's list, so that stays quiet. The list is replaced
+ * whole, though, so a name the file had turned off and the override leaves out
+ * is turned back on, and that is reported, as are a `[tools]` or a `disabled`
+ * the file holds in a shape that cannot be read. Only `disabled` is written:
+ * the rest of `[tools]` (timeouts, search backends, ...) stays as it is.
+ */
+function applyToolsDisabled({
+  existing,
+  override,
+}: {
+  existing: unknown;
+  override: ReasonixPermissionsOverride | undefined;
+}): { patch: { tools?: Record<string, unknown> }; entries: TrustAffectingEntry[] } {
+  const disabled = override?.tools?.disabled;
+  if (disabled === undefined) return { patch: {}, entries: [] };
+  const patch = { tools: { ...asReasonixRecord(existing), disabled } };
+  if (existing === undefined) return { patch, entries: [] };
+  if (!isRecord(existing)) {
+    return {
+      patch,
+      entries: [
+        {
+          label: "tools",
+          reason: replacedUnreadableReason({ shape: "object", toolLabel: REASONIX_TOOL_LABEL }),
+        },
+      ],
+    };
+  }
+  const before = existing.disabled;
+  if (before === undefined) return { patch, entries: [] };
+  if (!Array.isArray(before)) {
+    return {
+      patch,
+      entries: [
+        {
+          label: "tools.disabled",
+          reason: replacedUnreadableReason({ shape: "list", toolLabel: REASONIX_TOOL_LABEL }),
+        },
+      ],
+    };
+  }
+  const reEnabled = uniq(before.filter((name) => !disabled.includes(name as string)));
+  if (reEnabled.length === 0) return { patch, entries: [] };
+  return {
+    patch,
+    entries: [
+      {
+        label: "tools.disabled",
+        reason: `turns back on ${reEnabled
+          .map((name) => quoteValueForWarning(name))
+          .join(", ")}, which the file had turned off`,
+      },
+    ],
+  };
+}
+
 function parseReasonixConfig(fileContent: string): ReasonixConfig {
   const parsed = smolToml.parse(fileContent || smolToml.stringify({}));
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -562,6 +649,11 @@ export class ReasonixPermissions extends ToolPermissions {
     logger,
     global = false,
   }: ToolPermissionsFromRulesyncPermissionsParams): Promise<ReasonixPermissions> {
+    await warnIfReasonixNestedProjectConfigShadowed({
+      outputRoot,
+      global,
+      logger,
+    });
     const paths = this.getSettablePaths({ global });
     const filePath = join(outputRoot, paths.relativeDirPath, paths.relativeFilePath);
     const relativeFilePathForLog = toPosixPath(join(paths.relativeDirPath, paths.relativeFilePath));
@@ -599,7 +691,7 @@ export class ReasonixPermissions extends ToolPermissions {
     if (logger && managedToolNames.has(REASONIX_READ_TOOL_NAME)) {
       const readToolNames = new Set(reasonixToolNamesOf("read"));
       const droppedReadDenyEntries = toStringArray(existingPermissions.deny).filter((entry) => {
-        const { toolName } = parseReasonixPermissionEntry(entry);
+        const { toolName } = parseToolPatternEntry(entry);
         return readToolNames.has(toolName);
       });
       if (droppedReadDenyEntries.length > 0) {
@@ -634,8 +726,21 @@ export class ReasonixPermissions extends ToolPermissions {
         logger,
       }),
     );
+    trustAffecting.push(
+      ...applyAskOnExternalOrigin({
+        permissions: mergedPermissions,
+        override,
+        global,
+        relativeFilePath: relativeFilePathForLog,
+        logger,
+      }),
+    );
 
     const patch: Record<string, unknown> = { permissions: mergedPermissions };
+
+    const toolsDisabled = applyToolsDisabled({ existing: parsed.tools, override });
+    Object.assign(patch, toolsDisabled.patch);
+    trustAffecting.push(...toolsDisabled.entries);
 
     // Overlay the Reasonix-scoped override's `[sandbox]`/`[agent]` tables. Shallow
     // merged at the table's top level, so the override's keys win while unrelated
@@ -774,6 +879,24 @@ export class ReasonixPermissions extends ToolPermissions {
     ) {
       reasonixOverride.mode = permissions.mode;
     }
+    // `ask_on_external_origin` is user-config only, like `mode`.
+    const askOnExternalOrigin = permissions[REASONIX_ASK_ON_EXTERNAL_ORIGIN_KEY];
+    if (this.global && typeof askOnExternalOrigin === "boolean") {
+      reasonixOverride.askOnExternalOrigin = askOnExternalOrigin;
+    }
+    const toolsDisabled = asReasonixRecord(this.toml.tools).disabled;
+    if (Array.isArray(toolsDisabled)) {
+      const names = toStringArray(toolsDisabled);
+      if (names.length < toolsDisabled.length) {
+        warnWithFallback(
+          undefined,
+          `Reasonix permissions: ${this.getRelativePathFromCwd()} [tools] disabled holds ` +
+            `${toolsDisabled.length - names.length} non-string entries; they are not imported ` +
+            "into reasonix.tools.disabled, so the next generate drops them.",
+        );
+      }
+      reasonixOverride.tools = { disabled: names };
+    }
     if (Object.keys(sandbox).length > 0) reasonixOverride.sandbox = sandbox;
     if (Object.keys(agentPlanMode).length > 0) reasonixOverride.agent = agentPlanMode;
     if (allowSplit.exact.length > 0) reasonixOverride.rawAllow = allowSplit.exact;
@@ -841,7 +964,7 @@ function preserveExistingEntries({
     if (isReasonixExactCommandEntry(entry)) {
       return !rawOwnedEntries.has(entry);
     }
-    return !managedToolNames.has(parseReasonixPermissionEntry(entry).toolName);
+    return !managedToolNames.has(parseToolPatternEntry(entry).toolName);
   };
   const allow = toStringArray(existingPermissions.allow).filter(isPreserved);
   const ask = toStringArray(existingPermissions.ask).filter(isPreserved);
@@ -889,7 +1012,7 @@ function convertRulesyncToReasonixPermissions(config: PermissionsConfig): {
   for (const [category, rules] of Object.entries(config.permission)) {
     const reasonixToolName = toReasonixToolName(category);
     for (const [pattern, action] of Object.entries(rules)) {
-      const entry = buildReasonixPermissionEntry(reasonixToolName, pattern);
+      const entry = buildToolPatternEntry({ toolName: reasonixToolName, pattern });
       switch (action) {
         case "allow":
           allow.push(entry);
@@ -919,7 +1042,7 @@ function convertReasonixToRulesyncPermissions(params: {
 
   const processEntries = (entries: string[], action: PermissionAction) => {
     for (const entry of entries) {
-      const { toolName, pattern } = parseReasonixPermissionEntry(entry);
+      const { toolName, pattern } = parseToolPatternEntry(entry);
       const canonical = toCanonicalToolName(toolName);
       if (!permission[canonical]) {
         permission[canonical] = {};

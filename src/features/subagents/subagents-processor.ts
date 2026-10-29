@@ -64,6 +64,7 @@ import { LettacodeSubagent } from "./lettacode-subagent.js";
 import { MimocodeSubagent } from "./mimocode-subagent.js";
 import { OmpSubagent } from "./omp-subagent.js";
 import { OpenCodeSubagent } from "./opencode-subagent.js";
+import { Opencodev1Subagent } from "./opencodev1-subagent.js";
 import { PoolSubagent } from "./pool-subagent.js";
 import { QoderSubagent } from "./qoder-subagent.js";
 import { QwencodeSubagent } from "./qwencode-subagent.js";
@@ -126,6 +127,7 @@ type ToolSubagentFactory = {
     loadAdditionalImportFiles?(params: {
       outputRoot: string;
       global: boolean;
+      logger?: Logger;
     }): Promise<ToolSubagent[]>;
     /**
      * Optional content-aware ownership filter for tools whose subagent files
@@ -654,7 +656,9 @@ export const toolSubagentFactories = new Map<SubagentsProcessorToolTarget, ToolS
   [
     // Kiro CLI loads agent configs from both `.kiro/agents/` (workspace) and
     // `~/.kiro/agents/` (global); local agents take precedence over global
-    // ones with the same name. https://kiro.dev/docs/cli/custom-agents/configuration-reference/
+    // ones with the same name. Nested directories are read too, and the agent
+    // name is the path without the extension (`team/planner.json` is
+    // `team/planner`). https://kiro.dev/docs/custom-agents/
     "kiro-cli",
     {
       class: KiroCliSubagent,
@@ -662,13 +666,15 @@ export const toolSubagentFactories = new Map<SubagentsProcessorToolTarget, ToolS
         supportsProject: true,
         supportsSimulated: false,
         supportsGlobal: true,
-        filePattern: "*.json",
+        filePattern: "**/*.json",
+        supportsNestedPaths: true,
       },
     },
   ],
   [
     // Kiro IDE loads custom agents from `.kiro/agents/` (workspace) and
-    // `~/.kiro/agents/` (global). https://kiro.dev/docs/chat/subagents/
+    // `~/.kiro/agents/` (global), including nested directories.
+    // https://kiro.dev/docs/chat/subagents/ https://kiro.dev/docs/custom-agents/
     "kiro-ide",
     {
       class: KiroIdeSubagent,
@@ -676,7 +682,8 @@ export const toolSubagentFactories = new Map<SubagentsProcessorToolTarget, ToolS
         supportsProject: true,
         supportsSimulated: false,
         supportsGlobal: true,
-        filePattern: "*.md",
+        filePattern: "**/*.md",
+        supportsNestedPaths: true,
       },
     },
   ],
@@ -761,6 +768,18 @@ export const toolSubagentFactories = new Map<SubagentsProcessorToolTarget, ToolS
     "opencode",
     {
       class: OpenCodeSubagent,
+      meta: {
+        supportsProject: true,
+        supportsSimulated: false,
+        supportsGlobal: true,
+        filePattern: "*.md",
+      },
+    },
+  ],
+  [
+    "opencodev1",
+    {
+      class: Opencodev1Subagent,
       meta: {
         supportsProject: true,
         supportsSimulated: false,
@@ -1515,6 +1534,7 @@ export class SubagentsProcessor extends FeatureProcessor {
       const additionalSubagents = await factory.class.loadAdditionalImportFiles({
         outputRoot: this.outputRoot,
         global: this.global,
+        logger: this.logger,
       });
       toolSubagents.push(
         ...this.claimInlineSubagents({
