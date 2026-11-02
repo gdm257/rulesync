@@ -80,7 +80,6 @@ export abstract class RulesyncSourceConsumer {
     this.logger = logger;
     this.allowSymlinkEscape = allowSymlinkEscape;
   }
-
   protected recordRulesyncSourceLoadFailure(): void {
     this.rulesyncSourceLoadFailed = true;
   }

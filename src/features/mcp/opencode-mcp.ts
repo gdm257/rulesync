@@ -23,6 +23,10 @@ import {
   warnOpencodeDotDirOverrides,
 } from "../opencode-config.js";
 import {
+  findOpencodeMcpToolKeyOwner,
+  opencodeMcpToolPermissionKey,
+} from "../shared/opencode-family-mcp-tool-keys.js";
+import {
   applySharedConfigPatch,
   sharedConfigFileKey,
   undefinedWhenEmpty,
@@ -214,27 +218,46 @@ function convertFromOpencodeFormat(
   tools: Record<string, boolean> | undefined,
   remoteType: "sse" | "http",
 ): McpServers {
+  const serverNames = Object.keys(opencodeMcp);
+  const orphanTools = Object.fromEntries(
+    Object.entries(tools ?? {}).filter(([key]) => !findOpencodeToolOwner({ key, serverNames })),
+  );
   return {
-    ...orphanMcpToolFiltersToRulesync(opencodeMcp, tools),
+    ...orphanMcpToolFiltersToRulesync(opencodeMcp, orphanTools),
     ...convertOpencodeServers(opencodeMcp, tools, remoteType),
   };
+}
+
+/** Recognize both OpenCode's sanitized names and keys older rulesync versions wrote. */
+function findOpencodeToolOwner({
+  key,
+  serverNames,
+}: {
+  key: string;
+  serverNames: readonly string[];
+}) {
+  return findOpencodeMcpToolKeyOwner({
+    key,
+    serverNames,
+    builtinKeys: new Set<string>(),
+    acceptRawPrefix: true,
+  });
 }
 
 /** Split the shared top-level `tools` map into this server's own two lists. */
 function splitOpencodeServerTools(
   serverName: string,
+  serverNames: readonly string[],
   tools: Record<string, boolean> | undefined,
 ): { enabledTools: string[]; disabledTools: string[] } {
   const enabledTools: string[] = [];
   const disabledTools: string[] = [];
-  const prefix = `${serverName}_`;
-
   for (const [toolName, enabled] of Object.entries(tools ?? {})) {
-    if (!toolName.startsWith(prefix)) {
+    const owner = findOpencodeToolOwner({ key: toolName, serverNames });
+    if (owner?.serverName !== serverName) {
       continue;
     }
-    const toolSuffix = toolName.slice(prefix.length);
-    (enabled ? enabledTools : disabledTools).push(toolSuffix);
+    (enabled ? enabledTools : disabledTools).push(owner.toolName);
   }
   return { enabledTools, disabledTools };
 }
@@ -251,7 +274,11 @@ function convertOpencodeServers(
         Object.entries(serverConfig).filter(([key]) => !OPENCODE_KNOWN_SERVER_KEYS.has(key)),
       );
 
-      const { enabledTools, disabledTools } = splitOpencodeServerTools(serverName, tools);
+      const { enabledTools, disabledTools } = splitOpencodeServerTools(
+        serverName,
+        Object.keys(opencodeMcp),
+        tools,
+      );
 
       if (!isOpencodeTransportServer(serverConfig)) {
         // A toggle entry names a server another config layer defines, so there
@@ -506,12 +533,15 @@ function convertToOpencodeFormat(
         // filter turning off a dangerous tool is not this entry's to take away.
         if (serverConfig.enabledTools) {
           for (const tool of serverConfig.enabledTools) {
-            tools[`${serverName}_${tool}`] = true;
+            const key = opencodeMcpToolPermissionKey(serverName, tool);
+            // Different server/tool names can sanitize to the same key. An
+            // existing deny must survive a later allow, regardless of order.
+            tools[key] = tools[key] !== false;
           }
         }
         if (serverConfig.disabledTools) {
           for (const tool of serverConfig.disabledTools) {
-            tools[`${serverName}_${tool}`] = false;
+            tools[opencodeMcpToolPermissionKey(serverName, tool)] = false;
           }
         }
         return converted === null ? null : ([serverName, converted] as const);
@@ -537,6 +567,13 @@ const OpencodeMcpFeatureOptionsSchema = z.looseObject({
 export class OpencodeMcp extends ToolMcp {
   /** Directory layout; OpenCode forks (MiMo Code) override it. */
   protected static readonly layout: OpencodeLayout = OPENCODE_LAYOUT;
+
+  /**
+   * Per-server keys a fork's MCP schema adds on top of OpenCode's. On generate
+   * each one a canonical server carries is copied verbatim onto that server's
+   * local or remote entry, as `timeout` and `oauth` are. OpenCode adds none.
+   */
+  protected static readonly extraPassthroughServerFields: readonly string[] = [];
 
   private readonly json: OpencodeConfig;
 
@@ -735,6 +772,7 @@ export class OpencodeMcp extends ToolMcp {
       configShape,
       logger,
     );
+    this.copyExtraPassthroughServerFields({ convertedMcp, mcpServers: transformedServers });
     if (this.layout.configVersion === "v2") {
       warnAboutOpencodeV2SseServers({ mcpServers: transformedServers, convertedMcp, logger });
     }
@@ -775,6 +813,36 @@ export class OpencodeMcp extends ToolMcp {
       }),
       validate,
     });
+  }
+
+  /**
+   * Copies {@link OpencodeMcp.extraPassthroughServerFields} from each canonical
+   * server onto its generated transport entry. A toggle entry is left alone:
+   * it has no transport for these keys to configure.
+   */
+  private static copyExtraPassthroughServerFields({
+    convertedMcp,
+    mcpServers,
+  }: {
+    convertedMcp: Record<string, OpencodeMcpServer>;
+    mcpServers: McpServers;
+  }): void {
+    if (this.extraPassthroughServerFields.length === 0) {
+      return;
+    }
+    for (const [serverName, entry] of Object.entries(convertedMcp)) {
+      const source = Object.hasOwn(mcpServers, serverName) ? mcpServers[serverName] : undefined;
+      if (source === undefined || !isOpencodeTransportServer(entry)) {
+        continue;
+      }
+      const sourceRecord = source as Record<string, unknown>;
+      const entryRecord = entry as Record<string, unknown>;
+      for (const key of this.extraPassthroughServerFields) {
+        if (sourceRecord[key] !== undefined) {
+          entryRecord[key] = sourceRecord[key];
+        }
+      }
+    }
   }
 
   /**

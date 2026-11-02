@@ -48,6 +48,7 @@ const piSkillSectionSchema = z.looseObject({
 
 const antigravitySkillSectionSchema = z.looseObject({
   "disable-slash-command": z.optional(z.boolean()),
+  "disable-model-invocation": z.optional(z.boolean()),
   metadata: z.optional(z.looseObject({})),
 });
 
@@ -69,6 +70,8 @@ const RulesyncSkillFrontmatterSchemaInternal = z.looseObject({
   // `devin.triggers` section value overrides it.
   // `codexcli` writes this root value into `SKILL.md` as-is and also maps
   // `true` onto `policy.allow_implicit_invocation: false` in `agents/openai.yaml`.
+  // The Antigravity targets (antigravity-ide, antigravity-cli, antigravity-plugin)
+  // also write this root value into `SKILL.md`; their section value overrides it.
   "disable-model-invocation": z.optional(z.boolean()),
   // Default for tools that support the flag (claudecode, codebuddy, copilot, copilotcli,
   // crush, cursor, qwencode, vibe, grokcli, factorydroid, dsh, reasonix, commandcode, lettacode,
@@ -408,6 +411,9 @@ const RulesyncSkillFrontmatterSchemaInternal = z.looseObject({
       compatibility: z.optional(z.union([z.string(), z.looseObject({})])),
       metadata: z.optional(z.looseObject({})),
       "allowed-tools": z.optional(z.union([z.string(), z.array(z.string())])),
+      // Opt-in: not part of the Agent Skills spec (`skills-ref validate`
+      // rejects it), but honored by clients reading `.agents/skills/`.
+      "disable-model-invocation": z.optional(z.boolean()),
     }),
   ),
   hermesagent: z.optional(z.looseObject({})),
@@ -739,6 +745,7 @@ export type RulesyncSkillFrontmatterInput = {
     compatibility?: string | Record<string, unknown>;
     metadata?: Record<string, unknown>;
     "allowed-tools"?: string | string[];
+    "disable-model-invocation"?: boolean;
   };
   hermesagent?: Record<string, unknown>;
   vibe?: {
@@ -803,6 +810,7 @@ export type RulesyncSkillFrontmatterInput = {
 
 type AntigravitySkillSectionInput = {
   "disable-slash-command"?: boolean;
+  "disable-model-invocation"?: boolean;
   metadata?: Record<string, unknown>;
   [key: string]: unknown;
 };
