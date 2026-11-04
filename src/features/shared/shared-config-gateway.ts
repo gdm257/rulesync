@@ -1455,6 +1455,7 @@ export const SHARED_CONFIG_OWNERSHIP: Readonly<Record<string, SharedConfigFileDe
           "workflow_arpeggio",
           "workflow_runtime_prepare",
           "workflow_command_gates",
+          "workflow_system_commands",
           "sync_conflict_resolver",
           "allow_git_hooks",
           "allow_git_filters",
@@ -1573,17 +1574,17 @@ export const SHARED_CONFIG_OWNERSHIP: Readonly<Record<string, SharedConfigFileDe
   },
   // VS Code workspace settings (`.vscode/settings.json`): a general-purpose
   // user/project settings file. Copilot permissions owns only the flat dotted
-  // keys listed below (the `chat.tools.*.autoApprove` maps, `chat.permissions.default`
-  // and the `chat.agent.sandbox.*` leaves; VS Code stores dotted setting keys
+  // keys listed below (the `chat.tools.*.autoApprove` maps, `chat.permissions.default`,
+  // `chat.defaultConfiguration` and the `chat.agent.sandbox.*` leaves; VS Code stores dotted setting keys
   // flat at the top level); every unrelated editor setting is preserved by the
   // shallow merge. The Copilot MCP feature writes a SEPARATE file
   // (`.vscode/mcp.json`, declared just below).
   //
   // Three targets reach this file through the same `permissions` feature —
-  // `copilot` (the `chat.tools.*` keys, `chat.permissions.default` and the
-  // `chat.agent.sandbox.*` keys), `zoocode` (the `zoo-code.*` command
-  // lists) and `roo` (the same lists under the archived lineage's `roo-cline.*`
-  // spelling) — so `ownedKeys` is their union. They stay independent because a
+  // `copilot` (the `chat.tools.*` keys, `chat.permissions.default`,
+  // `chat.defaultConfiguration` and the `chat.agent.sandbox.*` keys), `zoocode`
+  // (the `zoo-code.*` command lists) and `roo` (the same lists under the
+  // archived lineage's `roo-cline.*` spelling) — so `ownedKeys` is their union. They stay independent because a
   // patch only ever names the keys its own adapter builds: generating for one
   // target never mentions the other's keys, and a key is dropped only when its
   // own adapter explicitly retracts it (patch value `undefined`).
@@ -1603,6 +1604,7 @@ export const SHARED_CONFIG_OWNERSHIP: Readonly<Record<string, SharedConfigFileDe
           "chat.tools.edits.autoApprove",
           "chat.tools.urls.autoApprove",
           "chat.permissions.default",
+          "chat.defaultConfiguration",
           "chat.agent.sandbox.enabled",
           "chat.agent.sandbox.network.allowNetwork",
           "chat.agent.sandbox.network.allowLocalNetwork",
@@ -1905,6 +1907,16 @@ export const SHARED_CONFIG_OWNERSHIP: Readonly<Record<string, SharedConfigFileDe
           "agentsMdExcludes",
         ],
       },
+    },
+  },
+  // TRAE hooks (`.trae/hooks.json`, project and user scope): `hooks` is the
+  // only rulesync-owned key, so `version` and any other top-level key the IDE
+  // writes survive, and an unparseable root is refused rather than replaced.
+  ".trae/hooks.json": {
+    format: "json",
+    invalidRootPolicy: "error",
+    features: {
+      hooks: { kind: "replace-owned-keys", ownedKeys: ["hooks"] },
     },
   },
   // TRAE's global permission file (`~/.trae/permission/global.json`) also holds

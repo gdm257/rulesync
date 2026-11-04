@@ -39,7 +39,7 @@ Rulesync supports both **generation** and **import** for All of the major AI cod
 | Zoo Code                  | zoocode            | ✅ 🌏 |   ✅   |  ✅ 🔧   |  ✅ 🌏   |    ✅     | ✅ 🌏  |       |     ✅      |        |
 | Rovodev (Atlassian) ⚠️    | rovodev            | ✅ 🌏 |        |  ✅ 🌏   |  ✅ 🌏   |   ✅ 🌏   | ✅ 🌏  |       |    ✅ 🌏    |   ✅   |
 | Takt                      | takt               | ✅ 🌏 |        |  ✅ 🌏   |  ✅ 🌏   |   ✅ 🌏   | ✅ 🌏  |       |    ✅ 🌏    | ✅ 🌏  |
-| Trae                      | trae               |  ✅   |   ✅   |    ✅    |  ✅ 🌏   |           | ✅ 🌏  |       |     🌏      |        |
+| Trae                      | trae               |  ✅   |   ✅   |    ✅    |  ✅ 🌏   |           | ✅ 🌏  | ✅ 🌏 |     🌏      |        |
 | Tabnine CLI ⚠️            | tabnine            | ✅ 🌏 |   ✅   | ✅ 🌏 🔧 |  ✅ 🌏   |   ✅ 🌏   | ✅ 🌏  | ✅ 🌏 |    ✅ 🌏    |        |
 | Continue ⚠️               | continue           | ✅ 🌏 | ✅ 🌏  |  ✅ 🌏   |  ✅ 🌏   |           | ✅ 🌏  | ✅ 🌏 |     🌏      |        |
 | Snowflake Cortex Code     | cortexcode         |  ✅   |        |    🌏    |          |   ✅ 🌏   | ✅ 🌏  | ✅ 🌏 |             |        |
@@ -116,6 +116,18 @@ project-plugin trust gate. Run Hermes from a trusted project root with
 `HERMES_ENABLE_PROJECT_PLUGINS=true` for an explicit, session-scoped opt-in. A
 future Hermes release that changes its loaders, schemas, or plugin API requires
 a new compatibility validation.
+
+## AugmentCode (Auggie 1.x) compatibility
+
+The `augmentcode` and `augmentcode-plugin` targets follow the stable Auggie CLI
+(0.36.0, npm `latest`). Auggie 1.x, a rewrite published on npm's `prerelease`
+tag, is documented at [docs.augmentcode.com/cli](https://docs.augmentcode.com/cli/whats-new),
+while the 0.x documentation moved under `/cli/v0/`. Rulesync's output stays
+loadable by both lines: permissions keep the legacy tool names both accept, and
+subagents keep writing `name`, which only 0.x requires. Import also reads the
+1.x spellings (`bash` shell rules, agents without `name`). One gap remains:
+1.x no longer loads `rules/` from plugins, so `augmentcode-plugin` rules reach
+0.x users only, and generate warns about it.
 
 ## Deprecation notes
 
