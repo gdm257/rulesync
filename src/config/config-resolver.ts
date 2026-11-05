@@ -1,11 +1,8 @@
 import { dirname, join, resolve } from "node:path";
 
-import { parse as parseJsonc } from "jsonc-parser";
-
 import {
   RULESYNC_CONFIG_RELATIVE_FILE_PATH,
   RULESYNC_LOCAL_CONFIG_RELATIVE_FILE_PATH,
-  RULESYNC_RELATIVE_DIR_PATH,
 } from "../constants/rulesync-paths.js";
 import {
   ALL_TOOL_TARGETS,
@@ -20,6 +17,7 @@ import {
   resolvePath,
   validateOutputRoot,
 } from "../utils/file.js";
+import { droppedPollutionKeysError, parseJsoncReportingDroppedKeys } from "../utils/jsonc.js";
 import {
   fallbackLogger,
   type Logger,
@@ -34,6 +32,7 @@ import {
   ConfigFile,
   ConfigFileSchema,
   ConfigParams,
+  expandInputRootSource,
   expandWildcardTargets,
   PartialConfigParams,
   RequiredConfigParams,
@@ -86,12 +85,43 @@ const getDefaults = (): ConfigDefaults => ({
   sources: [],
 });
 
+/**
+ * Parse the content of a config file (`rulesync.jsonc` / `rulesync.local.jsonc`)
+ * through the same strict, sanitizing JSONC parser as every other rulesync
+ * source.
+ *
+ * `jsonc-parser`'s bare `parse` recovers from syntax errors without reporting
+ * them, which let a typo (a missing comma, unquoted keys, trailing garbage)
+ * silently drop keys and run rulesync with a different config than the user
+ * wrote. Prototype-pollution keys are rejected rather than silently removed,
+ * matching the hooks, MCP and permissions sources.
+ */
+export function parseConfigFileContent({
+  content,
+  filePath,
+}: {
+  content: string;
+  filePath: string;
+}): unknown {
+  let result: ReturnType<typeof parseJsoncReportingDroppedKeys>;
+  try {
+    result = parseJsoncReportingDroppedKeys({ content });
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`Failed to parse ${JSON.stringify(filePath)}: ${detail}`, { cause: error });
+  }
+  if (result.droppedKeys.length > 0) {
+    throw droppedPollutionKeysError({ sourcePath: filePath, droppedKeys: result.droppedKeys });
+  }
+  return result.value;
+}
+
 const loadConfigFromFile = async (filePath: string): Promise<PartialConfigParams> => {
   if (!(await fileExists(filePath))) {
     return {};
   }
   const fileContent = await readFileContent(filePath);
-  const jsonData = parseJsonc(fileContent);
+  const jsonData = parseConfigFileContent({ content: fileContent, filePath });
   // Parse with ConfigFileSchema to allow $schema property, then extract config params
   const parsed: ConfigFile = ConfigFileSchema.parse(jsonData);
   // Exclude $schema from config params
@@ -135,49 +165,33 @@ export function mergeInputRootConfigs({
   };
 }
 
-/** Local config wins; an explicitly undefined local value falls back to base. */
-function mergeConfigValue<K extends keyof PartialConfigParams>(
-  key: K,
-  localConfig: PartialConfigParams,
-  baseConfig: PartialConfigParams,
-): PartialConfigParams[K] {
-  return localConfig[key] ?? baseConfig[key];
-}
-
 const mergeConfigs = (
   baseConfig: PartialConfigParams,
   localConfig: PartialConfigParams,
 ): PartialConfigParams => {
   // Local config takes precedence over base config
   // Only override if the value is explicitly set (not undefined)
-  return {
-    targets: mergeConfigValue("targets", localConfig, baseConfig),
-    features: mergeConfigValue("features", localConfig, baseConfig),
-    verbose: mergeConfigValue("verbose", localConfig, baseConfig),
-    delete: mergeConfigValue("delete", localConfig, baseConfig),
-    outputRoots: mergeConfigValue("outputRoots", localConfig, baseConfig),
-    global: mergeConfigValue("global", localConfig, baseConfig),
-    allowSymlinkEscape: mergeConfigValue("allowSymlinkEscape", localConfig, baseConfig),
-    silent: mergeConfigValue("silent", localConfig, baseConfig),
-    simulateCommands: mergeConfigValue("simulateCommands", localConfig, baseConfig),
-    simulateSubagents: mergeConfigValue("simulateSubagents", localConfig, baseConfig),
-    simulateSkills: mergeConfigValue("simulateSkills", localConfig, baseConfig),
-    preserveUnownedHooks: mergeConfigValue("preserveUnownedHooks", localConfig, baseConfig),
-    deriveSubprojectPathFromGlobs: mergeConfigValue(
-      "deriveSubprojectPathFromGlobs",
-      localConfig,
-      baseConfig,
-    ),
-    flattenedCommandNaming: mergeConfigValue("flattenedCommandNaming", localConfig, baseConfig),
-    language: mergeConfigValue("language", localConfig, baseConfig),
-    gitignoreTargetsOnly: mergeConfigValue("gitignoreTargetsOnly", localConfig, baseConfig),
-    gitignoreDestination: mergeConfigValue("gitignoreDestination", localConfig, baseConfig),
-    dryRun: mergeConfigValue("dryRun", localConfig, baseConfig),
-    check: mergeConfigValue("check", localConfig, baseConfig),
-    ...mergeInputRootConfigs({ baseConfig, localConfig }),
-    sources: mergeConfigValue("sources", localConfig, baseConfig),
-  };
+  const definedLocalConfig = Object.fromEntries(
+    Object.entries(localConfig).filter(([, value]) => value !== undefined),
+  );
+  return { ...baseConfig, ...definedLocalConfig };
 };
+
+/**
+ * Reject traversal patterns in the raw `inputRoot` / `inputRoots` values
+ * before `resolve()` normalizes them away.
+ */
+function validateInputRootFields({ inputRoot, inputRoots }: InputRootConfig): void {
+  if (inputRoot !== undefined) {
+    validateOutputRoot(inputRoot);
+  }
+
+  if (inputRoots !== undefined) {
+    for (const entry of inputRoots) {
+      validateOutputRoot(entry);
+    }
+  }
+}
 
 /**
  * Resolve a single config value honouring precedence:
@@ -350,30 +364,34 @@ export function resolveEffectiveInputRoots({
   candidates: string[];
   field: "inputRoot" | "inputRoots" | undefined;
 } {
-  let source: readonly string[] | undefined;
-  let field: "inputRoot" | "inputRoots" | undefined;
+  const hasCliInputRoot =
+    (cliInputRoots !== undefined && cliInputRoots.length > 0) || cliInputRoot !== undefined;
+  const fieldSource: InputRootConfig = hasCliInputRoot
+    ? { inputRoot: cliInputRoot, inputRoots: cliInputRoots }
+    : configByFile;
 
-  if (cliInputRoots !== undefined && cliInputRoots.length > 0) {
-    source = cliInputRoots;
-    field = "inputRoots";
-  } else if (cliInputRoot !== undefined) {
-    source = [join(cliInputRoot, RULESYNC_RELATIVE_DIR_PATH)];
-    field = "inputRoot";
-  } else if (configByFile.inputRoots !== undefined && configByFile.inputRoots.length > 0) {
-    source = configByFile.inputRoots;
-    field = "inputRoots";
-
-    if (configByFile.inputRoot !== undefined) {
-      logger?.debug(
-        `Both 'inputRoot' and 'inputRoots' were set after merging base and local configs; 'inputRoots' wins and 'inputRoot' was dropped.`,
-      );
-    }
-  } else if (configByFile.inputRoot !== undefined) {
-    source = [join(configByFile.inputRoot, RULESYNC_RELATIVE_DIR_PATH)];
-    field = "inputRoot";
-  } else {
-    source = [join(cwd, RULESYNC_RELATIVE_DIR_PATH)];
+  if (
+    !hasCliInputRoot &&
+    configByFile.inputRoots !== undefined &&
+    configByFile.inputRoots.length > 0 &&
+    configByFile.inputRoot !== undefined
+  ) {
+    logger?.debug(
+      `Both 'inputRoot' and 'inputRoots' were set after merging base and local configs; 'inputRoots' wins and 'inputRoot' was dropped.`,
+    );
   }
+
+  const field: "inputRoot" | "inputRoots" | undefined =
+    fieldSource.inputRoots !== undefined && fieldSource.inputRoots.length > 0
+      ? "inputRoots"
+      : fieldSource.inputRoot !== undefined
+        ? "inputRoot"
+        : undefined;
+  const source = expandInputRootSource({
+    inputRoot: fieldSource.inputRoot,
+    inputRoots: fieldSource.inputRoots,
+    cwd,
+  });
 
   // Resolve against the passed-in `cwd` rather than the ambient
   // `process.cwd()`, so a relative entry lands under the directory the caller
@@ -516,15 +534,7 @@ export class ConfigResolver {
     // patterns like `/foo/../bar` cannot slip through `resolve()`'s
     // normalization. We do not validate cwd itself because cwd is trusted
     // process state, not attacker-controlled input.
-    if (inputRoot !== undefined) {
-      validateOutputRoot(inputRoot);
-    }
-
-    if (inputRoots !== undefined) {
-      for (const entry of inputRoots) {
-        validateOutputRoot(entry);
-      }
-    }
+    validateInputRootFields({ inputRoot, inputRoots });
 
     const cliConfigAnchor = inputRoot;
     const hasCliInputRootOverride = inputRoot !== undefined || inputRoots !== undefined;
@@ -549,15 +559,10 @@ export class ConfigResolver {
     // caller did not supply their own (otherwise the CLI values already
     // covered that case above).
     if (!hasCliInputRootOverride) {
-      if (configByFile.inputRoot !== undefined) {
-        validateOutputRoot(configByFile.inputRoot);
-      }
-
-      if (configByFile.inputRoots !== undefined) {
-        for (const entry of configByFile.inputRoots) {
-          validateOutputRoot(entry);
-        }
-      }
+      validateInputRootFields({
+        inputRoot: configByFile.inputRoot,
+        inputRoots: configByFile.inputRoots,
+      });
     }
 
     // Per-file `assertTargetsFeaturesExclusive` in `loadConfigFromFile` only
