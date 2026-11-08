@@ -1346,6 +1346,40 @@ web_search_request = true
     expect(content.options.debug).toBe(true);
   });
 
+  it("should generate crush bash pattern rules into crush.json command lists", async () => {
+    const testDir = getTestDir();
+
+    await writeFileContent(
+      join(testDir, RULESYNC_PERMISSIONS_RELATIVE_FILE_PATH),
+      JSON.stringify(
+        {
+          permission: {
+            bash: {
+              "go build": "allow",
+              "kubectl get": "allow",
+              "kubectl *": "deny",
+              "helm *": "ask",
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    await runGenerate({ target: "crush", features: "permissions" });
+
+    // An exact allow becomes a safe command unless an ask/deny covers it
+    // (`kubectl get` is withheld by `kubectl *`); a whole-command deny becomes a
+    // blocked command; an ask is skipped, since blocking would refuse the
+    // command's read-only forms outright.
+    const content = JSON.parse(await readFileContent(join(testDir, "crush.json")));
+    expect(content.permissions).toEqual({
+      safe_commands: ["go build"],
+      blocked_commands: ["kubectl"],
+    });
+  });
+
   it("should generate pool permissions into .poolside/settings.yaml", async () => {
     const testDir = getTestDir();
 
@@ -1997,7 +2031,11 @@ enabled = true
       join(testDir, "crush.json"),
       JSON.stringify(
         {
-          permissions: { allowed_tools: ["bash", "view", "edit:write"] },
+          permissions: {
+            allowed_tools: ["bash", "view", "edit:write"],
+            safe_commands: ["go build"],
+            blocked_commands: ["kubectl"],
+          },
           options: { disabled_tools: ["fetch"] },
         },
         null,
@@ -2011,6 +2049,9 @@ enabled = true
       await readFileContent(join(testDir, RULESYNC_PERMISSIONS_RELATIVE_FILE_PATH)),
     );
     expect(content.permission.bash["*"]).toBe("allow");
+    expect(content.permission.bash["go build"]).toBe("allow");
+    expect(content.permission.bash.kubectl).toBe("deny");
+    expect(content.permission.bash["kubectl *"]).toBe("deny");
     expect(content.permission.read["*"]).toBe("allow");
     expect(content.permission.webfetch["*"]).toBe("deny");
     // `tool:action` entries are narrower than a tool-wide rule and are not imported.
@@ -2514,7 +2555,8 @@ describe("E2E: permissions (global mode)", () => {
       await readFileContent(join(homeDir, RULESYNC_PERMISSIONS_RELATIVE_FILE_PATH)),
     );
     expect(imported.permission).toEqual({
-      bash: { "git status": "allow", rm: "deny" },
+      // A prefix deny keeps its reach as a glob on import.
+      bash: { "git status": "allow", rm: "deny", "rm *": "deny" },
     });
     // The whole-group switches round-trip through the `bob` override block.
     expect(imported.bob).toEqual({ approval: { allowed_permissions: ["read", "execute"] } });
@@ -3787,7 +3829,7 @@ describe("E2E: permissions (global mode)", () => {
               "rm -rf *": "deny",
               "git push * --force": "deny",
             },
-            read: { "src/**": "allow" },
+            read: { "src/**": "allow", "~/.ssh/**": "deny" },
             webfetch: { "https://example.com/*": "allow" },
           },
         },
@@ -3815,7 +3857,13 @@ describe("E2E: permissions (global mode)", () => {
     // and a `*` that spans words has no spelling. Such a deny is widened to
     // its leading literal words, so it still blocks what it was meant to.
     expect(generated.permissions.allow).toContain("command(regex:^npm$ ^run$ ^test:.*$)");
-    expect(generated.permissions.deny).toEqual(["command(git push)", "command(rm -rf)"]);
+    // agy does not expand `~`, so a `~/` path is written with the absolute
+    // home directory; the file lives in that home and is never shared.
+    expect(generated.permissions.deny).toEqual([
+      "command(git push)",
+      "command(rm -rf)",
+      `read_file(${homeDir.replaceAll("\\", "/")}/.ssh)`,
+    ]);
     expect(generated.permissions.allow).toContain("read_file(src)");
     expect(generated.permissions.allow).toContain("read_url(example.com)");
   });

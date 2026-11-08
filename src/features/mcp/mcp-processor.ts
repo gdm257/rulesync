@@ -167,7 +167,7 @@ export const toolMcpFactories = new Map<McpProcessorToolTarget, ToolMcpFactory>(
       meta: {
         supportsProject: true,
         supportsGlobal: true,
-        supportsEnabledTools: false,
+        supportsEnabledTools: true,
         supportsDisabledTools: true,
       },
     },
@@ -179,7 +179,7 @@ export const toolMcpFactories = new Map<McpProcessorToolTarget, ToolMcpFactory>(
       meta: {
         supportsProject: true,
         supportsGlobal: true,
-        supportsEnabledTools: false,
+        supportsEnabledTools: true,
         supportsDisabledTools: true,
       },
     },
@@ -191,7 +191,7 @@ export const toolMcpFactories = new Map<McpProcessorToolTarget, ToolMcpFactory>(
       meta: {
         supportsProject: true,
         supportsGlobal: false,
-        supportsEnabledTools: false,
+        supportsEnabledTools: true,
         supportsDisabledTools: true,
       },
     },
@@ -1160,6 +1160,10 @@ function warnStrippedMcpServerFields({
 export class McpProcessor extends FeatureProcessor {
   private readonly toolTarget: McpProcessorToolTarget;
   private readonly global: boolean;
+
+  protected override sweepsThroughInRootLinks(): boolean {
+    return this.global;
+  }
   private readonly getFactory: GetFactory;
   private readonly featureOptions?: FeatureOptions;
 

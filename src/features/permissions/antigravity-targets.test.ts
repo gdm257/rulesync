@@ -5,16 +5,19 @@ import type { PermissionAction } from "../../types/permissions.js";
 import {
   buildAntigravityPermissionEntry,
   convertAntigravityToRulesyncPermissions,
+  convertRulesyncToAntigravityPermissions,
 } from "./antigravity-targets.js";
 
 function build({
   action,
   pattern,
   decision = "allow",
+  homeDirectory,
 }: {
   action: string;
   pattern: string;
   decision?: PermissionAction;
+  homeDirectory?: string;
 }) {
   const logger = createMockLogger();
   const entry = buildAntigravityPermissionEntry({
@@ -24,6 +27,7 @@ function build({
     decision,
     logger,
     toolLabel: "Antigravity CLI",
+    homeDirectory,
   });
   return { entry, logger };
 }
@@ -32,6 +36,7 @@ describe("buildAntigravityPermissionEntry", () => {
   describe("file targets", () => {
     it.each([
       ["src/**", "read_file(src)"],
+      ["C:/**", "read_file(C:/)"],
       ["src/**/*", "read_file(src)"],
       ["./src/**", "read_file(src)"],
       ["/etc/**", "read_file(/etc)"],
@@ -150,6 +155,86 @@ describe("buildAntigravityPermissionEntry", () => {
         expect(logger.warn).not.toHaveBeenCalled();
       },
     );
+  });
+
+  describe("home directory rewrite", () => {
+    it.each([
+      ["~/x.txt", "deny", "read_file(/home/me/x.txt)"],
+      ["~/x.txt", "allow", "read_file(/home/me/x.txt)"],
+      ["~/x.txt", "ask", "read_file(/home/me/x.txt)"],
+      ["~", "deny", "read_file(/home/me)"],
+      ["~/", "deny", "read_file(/home/me/)"],
+      ["~/.ssh/**", "deny", "read_file(/home/me/.ssh)"],
+      ["~/**", "deny", "read_file(/home/me)"],
+    ] as const)(
+      "writes %s (%s) with the absolute home directory and no warning",
+      (pattern, decision, expected) => {
+        const { entry, logger } = build({
+          action: "read_file",
+          pattern,
+          decision,
+          homeDirectory: "/home/me",
+        });
+        expect(entry).toBe(expected);
+        expect(logger.warn).not.toHaveBeenCalled();
+      },
+    );
+
+    it("rewrites the lead a home deny is widened to", () => {
+      const { entry, logger } = build({
+        action: "write_file",
+        pattern: "~/.ssh/*.pem",
+        decision: "deny",
+        homeDirectory: "/home/me",
+      });
+      expect(entry).toBe("write_file(/home/me/.ssh)");
+      expect(logger.warn).toHaveBeenCalledTimes(1);
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.stringContaining("The deny now blocks every path under `/home/me/.ssh`"),
+      );
+    });
+
+    it("writes a Windows home directory with forward slashes", () => {
+      const { entry } = build({
+        action: "read_file",
+        pattern: "~/x.txt",
+        decision: "deny",
+        homeDirectory: "C:\\Users\\me\\",
+      });
+      expect(entry).toBe("read_file(C:/Users/me/x.txt)");
+    });
+
+    it.each(["$HOME/x.txt", "${HOME}/x.txt", "~alice/x.txt"])("keeps %s as written", (pattern) => {
+      const { entry } = build({
+        action: "read_file",
+        pattern,
+        decision: "deny",
+        homeDirectory: "/home/me",
+      });
+      expect(entry).toBe(`read_file(${pattern})`);
+    });
+
+    it("still warns that a $HOME deny may block nothing", () => {
+      const { logger } = build({
+        action: "read_file",
+        pattern: "$HOME/x.txt",
+        decision: "deny",
+        homeDirectory: "/home/me",
+      });
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.stringContaining("this deny may block nothing"),
+      );
+    });
+
+    it("leaves non-path targets alone", () => {
+      const { entry } = build({
+        action: "command",
+        pattern: "~/bin/tool",
+        decision: "deny",
+        homeDirectory: "/home/me",
+      });
+      expect(entry).toBe("command(~/bin/tool)");
+    });
   });
 
   describe("URL targets", () => {
@@ -653,5 +738,122 @@ describe("convertAntigravityToRulesyncPermissions with prototype-pollution names
     expect(Object.getPrototypeOf(permission)).toBe(Object.prototype);
     expect(Object.hasOwn(permission, "__proto__")).toBe(false);
     expect(permission).toEqual({ read: { "src/**": "allow" } });
+  });
+});
+
+describe("convertAntigravityToRulesyncPermissions with path targets", () => {
+  const convert = (deny: string[]) =>
+    convertAntigravityToRulesyncPermissions({
+      allow: [],
+      ask: [],
+      deny,
+      toCategory: (action) => (action === "write_file" ? "write" : action),
+      toolLabel: "Antigravity",
+      logger: createMockLogger(),
+    }).permission;
+
+  it("imports a plain path as the path and its subtree, since a directory covers its contents", () => {
+    expect(convert(["write_file(src)", "write_file(/etc/ssl/)"])).toEqual({
+      write: {
+        src: "deny",
+        "src/**": "deny",
+        "/etc/ssl": "deny",
+        "/etc/ssl/**": "deny",
+      },
+    });
+  });
+
+  it("imports the workspace root as . and ./**", () => {
+    expect(convert(["write_file(.)"])).toEqual({ write: { ".": "deny", "./**": "deny" } });
+  });
+
+  it.each([
+    "src",
+    "src/",
+    "src//",
+    ".",
+    "/",
+    "//",
+    "C:/",
+    "C://",
+    "C:",
+    "~/x",
+    "C:/foo",
+    "a b",
+    "../x",
+  ])("regenerates the imported %s as the one target it came from", (target) => {
+    const imported = convertAntigravityToRulesyncPermissions({
+      allow: [`read_file(${target})`],
+      ask: [],
+      deny: [],
+      toCategory: (action) => (action === "read_file" ? "read" : action),
+      toolLabel: "Antigravity",
+      logger: createMockLogger(),
+    });
+    const regenerated = convertRulesyncToAntigravityPermissions({
+      config: imported,
+      toAction: (category) => (category === "read" ? "read_file" : category),
+      logger: createMockLogger(),
+      toolLabel: "Antigravity",
+    });
+    const expected = /^(?:[A-Za-z]:)?\/+$/.test(target)
+      ? target.replace(/\/+$/, "/")
+      : target.replace(/\/+$/, "");
+    expect(regenerated.allow).toEqual([`read_file(${expected})`]);
+  });
+
+  it("keeps the bare * and targets that already hold glob characters as written", () => {
+    expect(convert(["write_file(*)", "write_file(**/*.env)"])).toEqual({
+      write: { "*": "deny", "**/*.env": "deny" },
+    });
+  });
+});
+
+describe("convertAntigravityToRulesyncPermissions with a home directory", () => {
+  const convert = (deny: string[], homeDirectory?: string) =>
+    convertAntigravityToRulesyncPermissions({
+      allow: [],
+      ask: [],
+      deny,
+      toCategory: (action) => (action === "read_file" ? "read" : action),
+      toolLabel: "Antigravity CLI",
+      logger: createMockLogger(),
+      homeDirectory,
+    }).permission;
+
+  it("imports a path in the home directory as ~/...", () => {
+    expect(
+      convert(
+        ["read_file(/home/me/x.txt)", "read_file(/home/me)", "read_file(/home/meme/x)"],
+        "/home/me",
+      ),
+    ).toEqual({
+      read: {
+        "~/x.txt": "deny",
+        "~/x.txt/**": "deny",
+        "~": "deny",
+        "~/**": "deny",
+        "/home/meme/x": "deny",
+        "/home/meme/x/**": "deny",
+      },
+    });
+  });
+
+  it("imports a Windows home path written with forward slashes", () => {
+    expect(convert(["read_file(C:/Users/me/x.txt)"], "C:\\Users\\me")).toEqual({
+      read: { "~/x.txt": "deny", "~/x.txt/**": "deny" },
+    });
+  });
+
+  it("keeps absolute paths without a home directory", () => {
+    expect(convert(["read_file(/home/me/x.txt)"])).toEqual({
+      read: { "/home/me/x.txt": "deny", "/home/me/x.txt/**": "deny" },
+    });
+  });
+
+  it("does not touch targets of other actions", () => {
+    expect(convert(["mcp(/home/me/x)"], "/home/me")).toEqual({
+      mcp: { "/home/me/x": "deny" },
+    });
   });
 });
