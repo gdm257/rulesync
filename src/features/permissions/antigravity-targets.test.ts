@@ -125,6 +125,12 @@ describe("buildAntigravityPermissionEntry", () => {
       ["$HOME/.aws/credentials", "deny", "read_file($HOME/.aws/credentials)"],
       ["~/notes", "allow", "read_file(~/notes)"],
       ["config/${XDG_NAME}/x", "deny", "read_file(config/${XDG_NAME}/x)"],
+      ["%USERPROFILE%/.ssh/**", "deny", "read_file(%USERPROFILE%/.ssh)"],
+      ["%ProgramFiles(x86)%/App/**", "deny", "read_file(%ProgramFiles(x86)%/App)"],
+      ["%Common Files%/x.txt", "deny", "read_file(%Common Files%/x.txt)"],
+      ["~\\.ssh\\id_rsa", "deny", "read_file(~\\.ssh\\id_rsa)"],
+      ["~alice/.ssh/id_rsa", "deny", "read_file(~alice/.ssh/id_rsa)"],
+      ["~alice/**", "deny", "read_file(~alice)"],
     ] as const)("keeps %s but warns that it may not be expanded", (pattern, decision, expected) => {
       const { entry, logger } = build({ action: "read_file", pattern, decision });
       expect(entry).toBe(expected);
@@ -147,14 +153,113 @@ describe("buildAntigravityPermissionEntry", () => {
       );
     });
 
-    it.each(["app/routes/posts.$postId.tsx", "src/$lib/index.ts", "price$.txt", "~$report.docx"])(
-      "does not warn about the ordinary `$` in %s",
-      (pattern) => {
-        const { entry, logger } = build({ action: "write_file", pattern, decision: "deny" });
-        expect(entry).toBe(`write_file(${pattern})`);
+    it.each([
+      "app/routes/posts.$postId.tsx",
+      "src/$lib/index.ts",
+      "price$.txt",
+      "~$report.docx",
+      "~$tmp/x",
+      "100%/done.txt",
+      "a/%TEMP%/x",
+    ])("does not warn about an ordinary `$`, `%` or `~` in %s", (pattern) => {
+      const { entry, logger } = build({ action: "write_file", pattern, decision: "deny" });
+      expect(entry).toBe(`write_file(${pattern})`);
+      expect(logger.warn).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("home directory rewrite", () => {
+    it.each([
+      ["~/x.txt", "deny", "read_file(/home/me/x.txt)"],
+      ["~/x.txt", "allow", "read_file(/home/me/x.txt)"],
+      ["~/x.txt", "ask", "read_file(/home/me/x.txt)"],
+      ["~", "deny", "read_file(/home/me)"],
+      ["~/", "deny", "read_file(/home/me/)"],
+      ["~/.ssh/**", "deny", "read_file(/home/me/.ssh)"],
+      ["~/**", "deny", "read_file(/home/me)"],
+    ] as const)(
+      "writes %s (%s) with the absolute home directory and no warning",
+      (pattern, decision, expected) => {
+        const { entry, logger } = build({
+          action: "read_file",
+          pattern,
+          decision,
+          homeDirectory: "/home/me",
+        });
+        expect(entry).toBe(expected);
         expect(logger.warn).not.toHaveBeenCalled();
       },
     );
+
+    it("rewrites the lead a home deny is widened to", () => {
+      const { entry, logger } = build({
+        action: "write_file",
+        pattern: "~/.ssh/*.pem",
+        decision: "deny",
+        homeDirectory: "/home/me",
+      });
+      expect(entry).toBe("write_file(/home/me/.ssh)");
+      expect(logger.warn).toHaveBeenCalledTimes(1);
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.stringContaining("The deny now blocks every path under `/home/me/.ssh`"),
+      );
+    });
+
+    it("writes a Windows home directory with forward slashes", () => {
+      const { entry } = build({
+        action: "read_file",
+        pattern: "~/x.txt",
+        decision: "deny",
+        homeDirectory: "C:\\Users\\me\\",
+      });
+      expect(entry).toBe("read_file(C:/Users/me/x.txt)");
+    });
+
+    it.each(["$HOME/x.txt", "${HOME}/x.txt", "~alice/x.txt"])("keeps %s as written", (pattern) => {
+      const { entry } = build({
+        action: "read_file",
+        pattern,
+        decision: "deny",
+        homeDirectory: "/home/me",
+      });
+      expect(entry).toBe(`read_file(${pattern})`);
+    });
+
+    it.each(["%USERPROFILE%/x.txt", "~\\x.txt", "~alice/x.txt"])(
+      "keeps %s as written and warns that it may not be expanded",
+      (pattern) => {
+        const { entry, logger } = build({
+          action: "read_file",
+          pattern,
+          decision: "deny",
+          homeDirectory: "/home/me",
+        });
+        expect(entry).toBe(`read_file(${pattern})`);
+        expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("may not be expanded"));
+      },
+    );
+
+    it("still warns that a $HOME deny may block nothing", () => {
+      const { logger } = build({
+        action: "read_file",
+        pattern: "$HOME/x.txt",
+        decision: "deny",
+        homeDirectory: "/home/me",
+      });
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.stringContaining("this deny may block nothing"),
+      );
+    });
+
+    it("leaves non-path targets alone", () => {
+      const { entry } = build({
+        action: "command",
+        pattern: "~/bin/tool",
+        decision: "deny",
+        homeDirectory: "/home/me",
+      });
+      expect(entry).toBe("command(~/bin/tool)");
+    });
   });
 
   describe("home directory rewrite", () => {
