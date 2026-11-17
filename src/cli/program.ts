@@ -1,4 +1,4 @@
-import { Command, InvalidArgumentError } from "commander";
+import { Command } from "commander";
 
 import { addCommand, type AddCommandOptions } from "../lib/add.js";
 import { doctorCommand, type DoctorOptions } from "../lib/doctor.js";
@@ -25,7 +25,7 @@ import { mcpCommand } from "./commands/mcp.js";
 import { updateCommand, UpdateCommandOptions } from "./commands/update.js";
 import { wrapCommand as _wrapCommand } from "./wrap-command.js";
 
-const getVersion = () => "43.9.0";
+const getVersion = () => "43.9.1";
 const FEATURES_HELP = `${ALL_FEATURES.join(",")}; ignore is deprecated, use permissions`;
 
 function wrapCommand(
@@ -247,11 +247,6 @@ export function createProgram(): Command {
     .option("-V, --verbose", "Verbose output")
     .option("-s, --silent", "Suppress all output")
     .option("-g, --global", "Convert for global(user scope) configuration files")
-    .option(
-      "--allow-symlink-escape [boolean]",
-      "Write through a symbolic link that resolves outside the output root (global scope only)",
-      parseBooleanFlag,
-    )
     .option("--dry-run", "Dry run: show changes without writing files")
     .action(
       wrapCommand("convert", ErrorCodes.CONVERT_FAILED, async (logger, options) => {
@@ -368,11 +363,6 @@ export function createProgram(): Command {
       "Generate simulated skills. This feature is only available for copilot, cursor and codexcli.",
     )
     .option(
-      "--allow-symlink-escape [boolean]",
-      "Write through a symbolic link that resolves outside the output root (global scope only)",
-      parseBooleanFlag,
-    )
-    .option(
       "--input-roots <paths...>",
       "Ordered list of rulesync source-tree directories (e.g. .rulesync, .rulesync.local). Each entry is a source tree itself — the directory that directly contains rules/, skills/, mcp.jsonc, etc. The first root is required; later roots are optional overlays and may be absent. Later entries override earlier ones when the same relative source path is present in more than one root. Cannot be combined with --input-root.",
     )
@@ -482,14 +472,6 @@ export function createProgram(): Command {
     );
 
   return program;
-}
-
-/** Tri-state boolean flag: bare `--flag` is on, `=false` is an explicit off. */
-function parseBooleanFlag(raw: string | undefined): boolean | undefined {
-  if (raw === undefined) return true;
-  if (raw === "true") return true;
-  if (raw === "false") return false;
-  throw new InvalidArgumentError('expected "true" or "false"');
 }
 
 function parseInstallMode(raw: string | undefined): InstallMode | undefined {
