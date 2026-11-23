@@ -191,9 +191,11 @@ function effectiveSafeCommandLine(entry: string): string | undefined {
  * and without a Windows executable suffix. A `*` in the command word may
  * stand for a directory and part of a name, so when what follows it is the
  * tail of a wrapper name, everything before it collapses into `*`
- * (`b*nice` -> `*nice`, `/u*v` -> `*v`; `rm*` is left alone). The rest of the pattern is lower-cased as well, for a
- * nested wrapper spelled in another case. Used only to compare against the
- * wrapper spellings of a safe line, where it can only withhold more.
+ * (`b*nice` -> `*nice`, `/u*v` -> `*v`; `rm*` is left alone). The rest of
+ * the pattern is lower-cased as well, for a nested wrapper spelled in another
+ * case. Used only to compare against a lower-cased safe line, its `--` form
+ * and its wrapper spellings. Lower-casing the arguments too can only withhold
+ * more: a `go BUILD` deny also withholds `go build` (fail-closed).
  */
 function normalizeRestrictionCommandWord(pattern: string): string {
   const space = pattern.indexOf(" ");
@@ -216,9 +218,9 @@ function normalizeRestrictionCommandWord(pattern: string): string {
  * rules govern a command Crush would approve through it? Besides the line
  * itself, Crush approves it followed by `--` and behind a wrapper (or the
  * `time` keyword), whose name it normalizes (`./nice`, `/usr/bin/env`, `NICE`,
- * `nohup.exe`). The line and its wrapper spellings are compared against the
- * restrictions as written, and the wrapper spellings also against the
- * restrictions with their command word normalized the same way — which keeps
+ * `nohup.exe`). The line, its `--` form and its wrapper spellings are compared
+ * against both the restrictions as written and those with their command word
+ * normalized like Crush (including executable paths and case) — which keeps
  * an unrelated `rm *` from withholding the line, as a leading wildcard on the
  * spelling would. Canonically the stricter rule wins whatever its width
  * (`deny > ask > allow`), so any overlap withholds the line.
@@ -252,7 +254,7 @@ function createSafeCommandShadowTest(
   return (line) =>
     uniq([
       ...withSeparator([line, ...wrapped(line)]).flatMap((spelling) => test(spelling)),
-      ...withSeparator(wrapped(line.toLowerCase())).flatMap((spelling) =>
+      ...withSeparator([line.toLowerCase(), ...wrapped(line.toLowerCase())]).flatMap((spelling) =>
         testNormalized(spelling).map((pattern) => originalOf.get(pattern) ?? pattern),
       ),
     ]);

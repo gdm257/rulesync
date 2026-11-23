@@ -251,7 +251,7 @@ function canonicalToHermesHooks({
       );
     } else if (!HERMESAGENT_NATIVE_EVENTS.has(nativeEvent)) {
       logger?.warn(
-        `Hermes hook event "${nativeEvent}" is not documented by Hermes Agent v0.22.3; preserving it for forward compatibility.`,
+        `Hermes hook event "${nativeEvent}" is not documented by Hermes Agent v0.23.2; preserving it for forward compatibility.`,
       );
     }
     setHermesHookEntries({ result, event: nativeEvent, definitions, logger });
@@ -472,7 +472,7 @@ export class HermesagentHooks extends ToolHooks {
     });
   }
 
-  toRulesyncHooks(): RulesyncHooks {
+  toRulesyncHooks({ logger }: { logger?: Logger } = {}): RulesyncHooks {
     const config = parseSharedConfig({ format: "yaml", fileContent: this.getFileContent() });
     const hooks = hermesHooksToCanonical(config.hooks);
     return this.toRulesyncHooksDefault({
@@ -481,7 +481,7 @@ export class HermesagentHooks extends ToolHooks {
         global: this.global,
       }),
       fileContent: JSON.stringify(
-        buildImportedHooksConfig({ hooks, overrideKey: "hermesagent" }),
+        buildImportedHooksConfig({ logger, hooks, overrideKey: "hermesagent" }),
         null,
         2,
       ),

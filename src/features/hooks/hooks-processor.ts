@@ -1129,9 +1129,10 @@ export const toolHooksFactories = new Map<HooksProcessorToolTarget, ToolHooksFac
       supportedEvents: VIBE_HOOK_EVENTS,
       supportedHookTypes: ["command"],
       // Every Vibe event accepts a `match` (fnmatch glob or `re:` regex): a
-      // tool name on pre_tool/post_tool, an agent name on post_agent (v3.0.3+;
-      // the adapter writes `main` for `stop` and the matcher for
-      // `subagentStop`).
+      // tool name on pre_tool/post_tool, an agent name on post_agent,
+      // pre_agent, pre_llm and post_llm (the adapter writes `main` for `stop`
+      // and, by default, `beforeSubmitPrompt`), and the source / reason /
+      // notification type on session_start / session_end / notification.
       supportsMatcher: true,
       // The adapter only emits its own native events; unknown override-block
       // keys are dropped, so report them.
@@ -1288,8 +1289,9 @@ export const toolHooksFactories = new Map<HooksProcessorToolTarget, ToolHooksFac
       supportedEvents: CRUSH_HOOK_EVENTS,
       supportedHookTypes: ["command"],
       supportsMatcher: true,
-      // Event names under the `crush.hooks` override (e.g. ones an import
-      // filed there) are emitted verbatim by the adapter.
+      // A `crush.hooks` override key that names a Crush event (e.g. one an
+      // import filed there) is emitted verbatim by the adapter; any other key
+      // is skipped with a warning, since Crush rejects unknown events.
     },
   ],
   [

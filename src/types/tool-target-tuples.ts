@@ -260,6 +260,7 @@ export const subagentsProcessorToolTargetTuple = [
   "kiro-ide",
   "lettacode",
   "mimocode",
+  "musecode",
   "omp",
   "opencode",
   "opencodev1",
@@ -351,6 +352,7 @@ export const skillsProcessorToolTargetTuple = [
   "zoocode",
   "dsh",
   "lettacode",
+  "openclaw",
 ] as const;
 
 export const hooksProcessorToolTargetTuple = [

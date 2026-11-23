@@ -152,6 +152,21 @@ export const CopilotSandboxUserConfiguredPathsSchema = z.strictObject({
 });
 
 /**
+ * `chat.agent.sandbox.credentials.envVars` (VS Code 1.146+): environment
+ * variable names (never their secret values) mapped to the HTTPS hosts the
+ * Agent Host sandbox may inject each value into. Inside the sandbox the
+ * variable is masked.
+ *
+ * @see https://code.visualstudio.com/docs/agents/run/agent-sandboxing
+ */
+export const CopilotSandboxCredentialEnvVarsSchema = z.record(
+  z.string(),
+  z.strictObject({
+    injectHosts: z.array(z.string()),
+  }),
+);
+
+/**
  * The Agent Host sandbox settings VS Code 1.141 settled on, as a nested object
  * whose path mirrors the dotted setting key under `chat.agent.sandbox.` — e.g.
  * `network.allowNetwork` writes `chat.agent.sandbox.network.allowNetwork`.
@@ -177,6 +192,7 @@ const CopilotSandboxSchema = z.strictObject({
     z.strictObject({
       authenticategit: z.optional(z.boolean()),
       authenticategh: z.optional(z.boolean()),
+      envVars: z.optional(CopilotSandboxCredentialEnvVarsSchema),
     }),
   ),
   fileSystem: z.optional(
@@ -433,6 +449,33 @@ const ClaudecodePermissionsOverrideSchema = z.looseObject({
 });
 
 /**
+ * Tool-scoped override block for Command Code. The `permissions` object of
+ * `.commandcode/settings.json` carries three documented non-list fields with
+ * no canonical permission category: `defaultMode` (the session-start mode:
+ * `default`, `accept-edits`, `plan`, `yolo` or `dont-ask`, plus the aliases
+ * Command Code accepts such as `bypassPermissions` or `acceptEdits`),
+ * `additionalDirectories` (extra directories treated as inside the workspace)
+ * and `disableBypass` (`"disable"` or `true` makes `yolo` impossible to enter). Only
+ * these three are written; the managed `allow`/`ask`/`deny` lists stay driven
+ * by the shared `permission` block, and any other key placed here is ignored
+ * with a warning. Values that widen trust are written with a warning.
+ *
+ * @example
+ * { "permissions": { "defaultMode": "plan", "disableBypass": true } }
+ * @see https://commandcode.ai/docs/permissions
+ */
+const CommandcodePermissionsFieldsSchema = z.looseObject({
+  defaultMode: z.optional(z.string()),
+  additionalDirectories: z.optional(z.array(z.string())),
+  disableBypass: z.optional(z.union([z.literal("disable"), z.boolean()])),
+});
+
+const CommandcodePermissionsOverrideSchema = z.looseObject({
+  permission: z.optional(ToolScopedPermissionSchema),
+  permissions: z.optional(CommandcodePermissionsFieldsSchema),
+});
+
+/**
  * Tool-scoped override block for Mistral Vibe. Vibe's per-tool `BaseToolConfig`
  * carries a `sensitive_patterns` list — patterns that escalate to ASK even when
  * the tool's base permission is ALWAYS (allow). The canonical model can only set
@@ -502,15 +545,15 @@ const CursorPermissionsOverrideSchema = z.looseObject({
  * `tools` (`approvalMode` = plan/default/auto-edit/auto/yolo, `autoAccept`,
  * `sandbox`, `sandboxImage`, `disabled`, `visible`, `eager`, `listDirectory`,
  * `todoWrite`, `codeModeOnly`, `freeform`, `workflowsEnabled`, `workflowNameOnly`,
- * `executionSandbox`) and
+ * `executionSandbox`, `lspEnabled`) and
  * `security` (`folderTrust`, `allowedHttpHookUrls`, `allowPrivateNetworkHooks`,
  * `allowedInsecureVoiceBaseUrls`) and `skills` (the skill kill-switches
  * `disabled`, `defaultDisabled`, `enabled`, `disabledLevels`, each a list Qwen
  * Code unions across scopes) and `general` (`outputStyle`, the output style
  * that reshapes how responses are written). Qwen Code strips `tools.workflowsEnabled`,
- * `tools.executionSandbox`, `security.allowPrivateNetworkHooks` and
+ * `tools.executionSandbox`, `tools.lspEnabled`, `security.allowPrivateNetworkHooks` and
  * `security.allowedInsecureVoiceBaseUrls` out of workspace settings, so generate
- * skips those four in project scope and announces a granting value in global
+ * skips those five in project scope and announces a granting value in global
  * scope (any `executionSandbox` change counts). `tools.workflowNameOnly` is
  * written in both scopes, but a workspace may only turn it on, which the
  * project-scope note says. `security.allowedHttpHookUrls` (honored in a workspace only while no
@@ -726,8 +769,10 @@ export type ReasonixPermissionsOverride = z.infer<typeof ReasonixPermissionsOver
  * holds: `general.defaultPermissionMode`, `tools.core` / `tools.exclude`, the
  * MCP approval and loading keys under `mcp` (`allowed`, `excluded`,
  * `enableAllProjectMcpServers`, `enabledProjectMcpServers`, `lazyLoad`),
- * `agents.overrides`, the top-level `agentsMdExcludes` and the top-level
- * `autoMode` classifier guidance (`allow` / `soft_deny` / `environment`).
+ * `agents.overrides`, `security.disableYoloMode` (turns off the
+ * `bypass_permissions` / YOLO mode; it only hardens, so it is not announced),
+ * the top-level `agentsMdExcludes` and the top-level `autoMode` classifier
+ * guidance (`allow` / `soft_deny` / `environment`).
  * Qoder reads `autoMode` from the user settings only, so it is written by
  * `--global` generate alone. Only the keys listed here are written; any other
  * key of these groups or of `autoMode` (`tools.shell.pager`,
@@ -773,6 +818,11 @@ const QoderPermissionsOverrideSchema = z.looseObject({
   agents: z.optional(
     z.looseObject({
       overrides: z.optional(z.record(z.string(), z.looseObject({}))),
+    }),
+  ),
+  security: z.optional(
+    z.looseObject({
+      disableYoloMode: z.optional(z.boolean()),
     }),
   ),
   autoMode: z.optional(
@@ -1279,7 +1329,9 @@ export const ANTIGRAVITY_CLI_ARTIFACT_REVIEW_POLICIES = [
  * import filter for the same reason as {@link ANTIGRAVITY_CLI_TOOL_PERMISSIONS}.
  * `auto` (Preview) requires the terminal sandbox (`enableTerminalSandbox`), is
  * not offered to business or enterprise accounts, and falls back to `default`
- * when unavailable.
+ * when unavailable. Canonical `default` is stored by the CLI as `""` (the
+ * translation lives in `antigravity-cli-permissions.ts`), and since CLI 1.5.7
+ * an omitted `agentMode` starts in `auto` where available.
  * @see https://antigravity.google/docs/cli/modes
  */
 export const ANTIGRAVITY_CLI_AGENT_MODES = ["default", "accept-edits", "plan", "auto"] as const;
@@ -1589,15 +1641,20 @@ const CodexcliPermissionsOverrideSchema = z.looseObject({
   /**
    * The `[auto_review]` table of `config.toml`, which configures the reviewer
    * that `approvals_reviewer = "auto_review"` (Rulesync's default) selects:
-   * `policy` / `extra_policy` (text inserted into the reviewer prompt),
+   * `policy` / `extra_policy` (text inserted into the reviewer prompt;
+   * `extra_policy` only up to Codex 0.168.0),
    * `timeout_ms` (the review budget, Codex 0.165.0+; `0` waits without a
    * deadline), `circuit_break_action` (`default` | `strict`) and
    * `conversation_history_max_output_tokens` (a positive token cap). Codex
    * rejects the whole config file when one of these has the wrong type or is
    * out of range (`timeout_ms` is a `u32`, the token cap a `NonZeroUsize`), so
    * they are checked here; every other key passes through verbatim.
+   * `extra_policy` and `experimental_policy_template` were removed in Codex
+   * 0.169.0 (openai/codex PR #60646): newer Codex ignores them and warns at
+   * startup (only `--strict-config` rejects them), so they are still accepted
+   * and written for older Codex, and generate warns when they are authored.
    *
-   * @see https://github.com/openai/codex/blob/rust-v0.166.0/codex-rs/config/src/config_toml.rs (`AutoReviewToml`)
+   * @see https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/config/src/config_toml.rs (`AutoReviewToml`)
    */
   auto_review: z.optional(
     z.looseObject({
@@ -1826,7 +1883,7 @@ export const PermissionsConfigSchema = z.looseObject({
   continue: z.optional(CanonicalPermissionsOverrideSchema),
   copilot: z.optional(CopilotPermissionsOverrideSchema),
   codebuddy: z.optional(CodebuddyPermissionsOverrideSchema),
-  commandcode: z.optional(CanonicalPermissionsOverrideSchema),
+  commandcode: z.optional(CommandcodePermissionsOverrideSchema),
   lettacode: z.optional(CanonicalPermissionsOverrideSchema),
   crush: z.optional(CanonicalPermissionsOverrideSchema),
   goose: z.optional(CanonicalPermissionsOverrideSchema),

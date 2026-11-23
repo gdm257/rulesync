@@ -1,4 +1,3 @@
-// cspell:ignore nothrow -- Bun Shell API (`.nothrow()`)
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -6,10 +5,24 @@ import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { setupTestDirectory } from "../../test-utils/test-directories.js";
-import { CANONICAL_TO_OPENCODE_EVENT_NAMES, type HooksConfig } from "../../types/hooks.js";
+import {
+  CANONICAL_TO_OPENCODE_EVENT_NAMES,
+  CANONICAL_TO_OPENCODE_V2_EVENT_NAMES,
+  type HooksConfig,
+  OPENCODE_HOOK_EVENTS,
+  OPENCODE_V2_HOOK_EVENTS,
+} from "../../types/hooks.js";
 import { writeFileContent } from "../../utils/file.js";
-import { buildBlockReasonSanitizerLines } from "./hook-block-reason.js";
-import { generateOpencodeStylePluginCode } from "./opencode-style-generator.js";
+import {
+  ALWAYS_BLOCKING_EVENTS,
+  BLOCKING_HOOKS,
+  generateOpencodeStylePluginCode,
+  SHELL_EVENT_TOOL_GATES,
+} from "./opencode-style-generator.js";
+import {
+  generateOpencodeV2PluginCode,
+  isBlockingOpencodeV2Target,
+} from "./opencode-v2-plugin-generator.js";
 
 const SUPPORTED_EVENTS = [
   "sessionStart",
@@ -20,49 +33,32 @@ const SUPPORTED_EVENTS = [
 ];
 
 type ShellResult = { exitCode: number; stdout: string; stderr: string };
-type ShellCall = { command: string; values: unknown[]; nothrow: boolean; quiet: boolean };
+type ShellCall = { command: string; values: unknown[] };
 
 /**
- * A stand-in for Bun Shell's `$`: records each command (with the interpolated
- * values replaced by `<value>`) and resolves `.quiet()` with a scripted
- * result. Mirrors Bun's default mode, where a non-zero exit rejects unless
- * `.nothrow()` was called first. Commands awaited without `.quiet()` (the
- * handlers without a stdin payload) resolve to the shell object itself.
+ * Stubs the `Bun.spawn` the generated plugin runs commands with: answers the
+ * Bun CLI probe, records each command with its stdin as `values[0]` and
+ * settles with a scripted result. Returns `$` too, for the plugin context.
  */
-function createFakeShell(resultFor: (command: string) => ShellResult) {
+function createFakeShell(
+  resultFor: (command: string) => ShellResult,
+  probe: () => Record<string, unknown> | undefined = () => undefined,
+) {
   const calls: ShellCall[] = [];
-  const $ = (strings: TemplateStringsArray, ...values: unknown[]) => {
-    const call: ShellCall = {
-      command: strings.join("<value>"),
-      values,
-      nothrow: false,
-      quiet: false,
-    };
-    calls.push(call);
-    const settle = () => {
-      const result = resultFor(call.command);
-      if (result.exitCode !== 0 && !call.nothrow) {
-        return Promise.reject(new Error(`ShellError: exit code ${result.exitCode}`));
+  const stream = (text: string) => new Response(text).body;
+  vi.stubGlobal("Bun", {
+    sleep: (ms: number) => new Promise((resolve) => setTimeout(resolve, ms)),
+    spawn: (argv: string[], options: { stdin: Uint8Array | string }) => {
+      const command = String(argv.at(-1)).replace(/^export BUN_BE_BUN=\n/, "");
+      if (command === "echo rulesync") {
+        return { stdout: stream("rulesync"), ...(probe() ?? { exited: Promise.resolve(0) }) };
       }
-      return Promise.resolve({
-        exitCode: result.exitCode,
-        stdout: Buffer.from(result.stdout),
-        stderr: Buffer.from(result.stderr),
-      });
-    };
-    const shellPromise = {
-      nothrow() {
-        call.nothrow = true;
-        return shellPromise;
-      },
-      quiet() {
-        call.quiet = true;
-        return settle();
-      },
-    };
-    return shellPromise;
-  };
-  return { $, calls };
+      calls.push({ command, values: [new TextDecoder().decode(options.stdin as Uint8Array)] });
+      const { exitCode, stdout, stderr } = resultFor(command);
+      return { exited: Promise.resolve(exitCode), stdout: stream(stdout), stderr: stream(stderr) };
+    },
+  });
+  return { $: undefined, calls };
 }
 
 const ok = (stdout = ""): ShellResult => ({ exitCode: 0, stdout, stderr: "" });
@@ -85,6 +81,7 @@ describe("generateOpencodeStylePluginCode", () => {
   afterEach(async () => {
     await cleanup();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   const generate = (hooks: HooksConfig["hooks"], exportStyle: "named" | "default" = "named") =>
@@ -128,66 +125,50 @@ describe("generateOpencodeStylePluginCode", () => {
         ],
       });
 
-      expect(code).toBe(
-        [
-          "export const RulesyncHooksPlugin = async ({ $, directory }) => {",
-          ...buildBlockReasonSanitizerLines({ typed: false }).map((line) =>
-            line === "" ? "" : `  ${line}`,
-          ),
-          "",
-          "  const __rulesyncEnforcePreToolUseResult = (result) => {",
-          "    const stderr = result.stderr.toString();",
-          "    if (result.exitCode === 0) {",
-          "      let parsed;",
-          "      try {",
-          "        parsed = JSON.parse(result.stdout.toString());",
-          "      } catch {",
-          "        return;",
-          "      }",
-          '      const specific = parsed && typeof parsed === "object" ? parsed.hookSpecificOutput : undefined;',
-          '      if (specific && typeof specific === "object" && specific.permissionDecision === "deny") {',
-          "        throw new Error(",
-          '          (typeof specific.permissionDecisionReason === "string" &&',
-          "            sanitizeBlockReason(specific.permissionDecisionReason)) ||",
-          '            "Blocked by a preToolUse hook.",',
-          "        );",
-          "      }",
-          "      return;",
-          "    }",
-          "    if (result.exitCode === 2) {",
-          '      throw new Error(sanitizeBlockReason(stderr) || "Blocked by a preToolUse hook.");',
-          "    }",
-          "    throw new Error(",
-          "      sanitizeBlockReason(stderr) ||",
-          '        "preToolUse hook command failed with exit code " + result.exitCode + ".",',
-          "    );",
-          "  };",
-          "  return {",
-          '    "tool.execute.before": async (input, output) => {',
-          "      let __rulesyncPreToolUseInputCache;",
-          "      const __rulesyncPreToolUseInput = () =>",
-          "        (__rulesyncPreToolUseInputCache ??= JSON.stringify({",
-          '          hook_event_name: "PreToolUse",',
-          "          session_id: input.sessionID,",
-          "          tool_use_id: input.callID,",
-          "          tool_name: input.tool,",
-          "          tool_input: output?.args,",
-          "          cwd: directory ?? process.cwd(),",
-          "        }));",
-          "      __rulesyncEnforcePreToolUseResult(await $`echo ${__rulesyncPreToolUseInput()} | guard.sh`.nothrow().quiet());",
-          "      {",
-          '        const __re = new RegExp("bash");',
-          "        if (__re.test(input.tool)) {",
-          "          __rulesyncEnforcePreToolUseResult(await $`echo ${__rulesyncPreToolUseInput()} | bash-guard.sh`.nothrow().quiet());",
-          "        }",
-          "      }",
-          "    },",
-          "  };",
-          "};",
-          "",
-        ].join("\n"),
+      expect(code.startsWith("export const RulesyncHooksPlugin = async ({ directory }) => {")).toBe(
+        true,
       );
+      for (const line of [
+        "  const __rulesyncEnforcePreToolUseResult = (result, failClosed) => {",
+        '    "tool.execute.before": async (input, output) => {',
+        "          tool_input: output?.args,",
+        "          cwd: directory ?? process.cwd(),",
+        '      __rulesyncEnforcePreToolUseResult(await __rulesyncRunCommand({ command: "guard.sh", input: __rulesyncPreToolUseInput(), seconds: 600 }));',
+        '        const __re = new RegExp("bash");',
+        '          __rulesyncEnforcePreToolUseResult(await __rulesyncRunCommand({ command: "bash-guard.sh", input: __rulesyncPreToolUseInput(), seconds: 600 }));',
+      ]) {
+        expect(code).toContain(line);
+      }
       execFileSync("node", ["--input-type=module", "--check"], { input: code });
+    });
+
+    it("should pass an explicit failClosed to the timeout check and leave an unset one out", () => {
+      const code = generate({
+        preToolUse: [
+          { type: "command", command: "closed.sh", failClosed: true },
+          { type: "command", command: "open.sh", failClosed: false },
+          { type: "command", command: "default.sh" },
+        ],
+      });
+      const runStatement = (command: string) =>
+        code
+          .split("\n")
+          .map((line) => line.trim())
+          .find((line) => line.includes(`command: ${JSON.stringify(command)},`));
+
+      expect(runStatement("closed.sh")).toMatch(
+        /^__rulesyncEnforcePreToolUseResult\(await __rulesyncRunCommand\(\{ .* \}\), true\);$/,
+      );
+      expect(runStatement("open.sh")).toMatch(
+        /^__rulesyncEnforcePreToolUseResult\(await __rulesyncRunCommand\(\{ .* \}\), false\);$/,
+      );
+      expect(runStatement("default.sh")).toMatch(
+        /^__rulesyncEnforcePreToolUseResult\(await __rulesyncRunCommand\(\{ .* \}\)\);$/,
+      );
+      // Unset and `true` both deny a timed-out call; only an explicit `false` lets it through.
+      expect(code).toContain(
+        'if (failClosed !== false) throw new Error("preToolUse hook timed out.");',
+      );
     });
 
     it("should pass a Claude Code-style payload with the raw OpenCode tool name on stdin", async () => {
@@ -204,9 +185,7 @@ describe("generateOpencodeStylePluginCode", () => {
       );
 
       expect(calls).toHaveLength(1);
-      expect(calls[0]?.command).toBe("echo <value> | guard.sh");
-      expect(calls[0]?.nothrow).toBe(true);
-      expect(calls[0]?.quiet).toBe(true);
+      expect(calls[0]?.command).toBe("guard.sh");
       expect(JSON.parse(String(calls[0]?.values[0]))).toEqual({
         hook_event_name: "PreToolUse",
         session_id: "ses_1",
@@ -383,6 +362,69 @@ describe("generateOpencodeStylePluginCode", () => {
       ).rejects.toThrow("preToolUse hook command failed with exit code 1.");
     });
 
+    it("should probe the Bun CLI again when its time limit cut the last probe short", async () => {
+      vi.useFakeTimers();
+      let probes = 0;
+      const { calls } = createFakeShell(
+        () => ok(),
+        () => {
+          probes += 1;
+          if (probes > 1) return undefined;
+          let kill = () => {};
+          const exited = new Promise<number>((resolve) => (kill = () => resolve(1)));
+          return { exited, kill, stdout: new Response("").body };
+        },
+      );
+      const before = await loadBeforeHook({
+        code: generate({ preToolUse: [{ type: "command", command: "guard.sh" }] }),
+        exportStyle: "named",
+        $: undefined,
+      });
+
+      // The hung probe is killed after 10 s; this call falls back (to a Bun Shell the fake lacks).
+      const first = before({ tool: "bash", sessionID: "s", callID: "c" }, { args: {} });
+      const settled = expect(first).rejects.toThrow();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await settled;
+      // It counts as no Bun CLI for 5 minutes; past that, the next command probes again.
+      await vi.advanceTimersByTimeAsync(300_000);
+      await before({ tool: "bash", sessionID: "s", callID: "c" }, { args: {} });
+      vi.useRealTimers();
+
+      expect(probes).toBe(2);
+      expect(calls.map((call) => call.command)).toEqual(["guard.sh"]);
+    });
+
+    it("should probe the Bun CLI again when the last probe exited 0 without printing rulesync", async () => {
+      vi.useFakeTimers();
+      let probes = 0;
+      const { calls } = createFakeShell(
+        () => ok(),
+        () => {
+          probes += 1;
+          if (probes > 1) return undefined;
+          return { exited: Promise.resolve(0), stdout: new Response("not bun").body };
+        },
+      );
+      const before = await loadBeforeHook({
+        code: generate({ preToolUse: [{ type: "command", command: "guard.sh" }] }),
+        exportStyle: "named",
+        $: undefined,
+      });
+
+      // The probe exits 0 with other output; this call falls back (to a Bun Shell the fake lacks).
+      await expect(
+        before({ tool: "bash", sessionID: "s", callID: "c" }, { args: {} }),
+      ).rejects.toThrow();
+      // It counts as no Bun CLI for 5 minutes, not for the life of the process.
+      await vi.advanceTimersByTimeAsync(300_000);
+      await before({ tool: "bash", sessionID: "s", callID: "c" }, { args: {} });
+      vi.useRealTimers();
+
+      expect(probes).toBe(2);
+      expect(calls.map((call) => call.command)).toEqual(["guard.sh"]);
+    });
+
     it("should not run a command whose matcher does not match the raw tool name", async () => {
       const { $, calls } = createFakeShell(() => ({ exitCode: 2, stdout: "", stderr: "denied" }));
       const before = await loadBeforeHook({
@@ -405,7 +447,7 @@ describe("generateOpencodeStylePluginCode", () => {
       });
 
       expect(code).toContain(
-        "await $`echo ${__rulesyncPreToolUseInput()} | echo \\${HOME} \\`id\\` \\\\x`.nothrow().quiet()",
+        '__rulesyncRunCommand({ command: "echo \\\\${HOME} \\\\`id\\\\` \\\\\\\\x", input: __rulesyncPreToolUseInput(), seconds: 600 })',
       );
       execFileSync("node", ["--input-type=module", "--check"], { input: code });
     });
@@ -416,16 +458,20 @@ describe("generateOpencodeStylePluginCode", () => {
       });
 
       expect(code).toContain('"tool.execute.before": async (input) => {');
-      expect(code).toContain("        await $`pre-shell.sh`;");
+      expect(code).toContain(
+        '        await __rulesyncRunHook({ label: "beforeShellExecution", command: "pre-shell.sh", input: "", blocking: true, seconds: 600 });',
+      );
       expect(code).not.toContain("__rulesyncEnforcePreToolUseResult");
       expect(code).not.toContain("JSON.stringify");
     });
 
-    it("should leave postToolUse handlers unchanged", () => {
+    it("should pipe a PostToolUse payload and only log a failing command", () => {
       const code = generate({ postToolUse: [{ type: "command", command: "post.sh" }] });
 
-      expect(code).toContain('"tool.execute.after": async (input) => {');
-      expect(code).toContain("      await $`post.sh`;");
+      expect(code).toContain('"tool.execute.after": async (input, output) => {');
+      expect(code).toContain(
+        '      await __rulesyncRunHook({ label: "postToolUse", command: "post.sh", input: __rulesyncPostToolUseInput(), blocking: false, seconds: 600 });',
+      );
       expect(code).not.toContain("__rulesyncEnforcePreToolUseResult");
     });
   });
@@ -441,8 +487,8 @@ describe("generateOpencodeStylePluginCode", () => {
         [
           "export default {",
           '  id: "rulesync-hooks",',
-          "  server: async ({ $, directory }) => {",
-          "    const MAX_BLOCK_REASON_LENGTH = 2000;",
+          "  server: async ({ directory }) => {",
+          "    const __rulesyncRead = (stream, limit = 1048576) => {",
         ].join("\n"),
       );
       expect(code).toContain(
@@ -453,7 +499,7 @@ describe("generateOpencodeStylePluginCode", () => {
         ].join("\n"),
       );
       expect(code).toContain(
-        "            __rulesyncEnforcePreToolUseResult(await $`echo ${__rulesyncPreToolUseInput()} | guard.sh`.nothrow().quiet());",
+        '            __rulesyncEnforcePreToolUseResult(await __rulesyncRunCommand({ command: "guard.sh", input: __rulesyncPreToolUseInput(), seconds: 600 }));',
       );
       execFileSync("node", ["--input-type=module", "--check"], { input: code });
     });
@@ -475,5 +521,93 @@ describe("generateOpencodeStylePluginCode", () => {
         tool_input: { command: "ls" },
       });
     });
+  });
+});
+
+describe("sessionStart context", () => {
+  const config = (hooks: HooksConfig["hooks"]): HooksConfig => ({ version: 1, hooks });
+  // Every target that shares these generators, with the hook its plugin adds the context through.
+  const targets = [
+    ...(["opencodev1", "kilo", "mimocode"] as const).map((target) => ({
+      target,
+      hook: '"experimental.chat.system.transform": async (input, output) => {',
+      start: "await __rulesyncSessionStart(",
+      generate: (hooks: HooksConfig["hooks"]) =>
+        generateOpencodeStylePluginCode(
+          config(hooks),
+          OPENCODE_HOOK_EVENTS,
+          target,
+          CANONICAL_TO_OPENCODE_EVENT_NAMES,
+          target === "kilo" ? "default" : "named",
+        ),
+    })),
+    {
+      target: "opencode",
+      hook: 'await ctx.session.hook("context", async (event) => {',
+      // The serial V2 event loop must not wait for the commands.
+      start: "void __rulesyncSessionStart(",
+      generate: (hooks: HooksConfig["hooks"]) =>
+        generateOpencodeV2PluginCode({
+          config: config(hooks),
+          supportedEvents: OPENCODE_V2_HOOK_EVENTS,
+          toolConfigKey: "opencode",
+          eventMap: CANONICAL_TO_OPENCODE_V2_EVENT_NAMES,
+        }),
+    },
+  ];
+
+  it.each(targets)(
+    "adds it through the system prompt hook in $target",
+    ({ hook, start, generate }) => {
+      const content = generate({ sessionStart: [{ command: "echo context" }] });
+
+      expect(content.split(hook).length - 1).toBe(1);
+      expect(content).toContain(start);
+      expect(content).toContain("context: true }));");
+      expect(content).toContain(
+        'if (event.type === "session.deleted") __rulesyncSessionContexts.delete(',
+      );
+      execFileSync("node", ["--input-type=module", "--check"], { input: content });
+    },
+  );
+
+  it.each(targets)(
+    "leaves the $target plugin unchanged without sessionStart",
+    ({ hook, generate }) => {
+      const content = generate({ stop: [{ command: "echo stop" }] });
+
+      expect(content).not.toContain(hook);
+      expect(content).not.toContain("__rulesyncSessionContext");
+      expect(content).toContain('command: "echo stop"');
+    },
+  );
+});
+
+describe("ALWAYS_BLOCKING_EVENTS", () => {
+  // The failClosed warnings rely on this set; it must match what the plugins actually block on.
+  const expected = [...ALWAYS_BLOCKING_EVENTS, "preToolUse"].toSorted();
+
+  it("matches the V1 plugin's blocking hooks", () => {
+    const blocking = Object.keys({
+      ...CANONICAL_TO_OPENCODE_EVENT_NAMES,
+      ...SHELL_EVENT_TOOL_GATES,
+    })
+      .filter((event) => {
+        const toolEvent =
+          SHELL_EVENT_TOOL_GATES[event]?.toolEvent ?? CANONICAL_TO_OPENCODE_EVENT_NAMES[event];
+        return toolEvent !== undefined && BLOCKING_HOOKS.has(toolEvent);
+      })
+      .toSorted();
+
+    expect(blocking).toEqual(expected);
+  });
+
+  it("matches the V2 plugin's blocking hook points, minus the V1-only userPromptExpansion", () => {
+    const blocking = Object.entries(CANONICAL_TO_OPENCODE_V2_EVENT_NAMES)
+      .filter(([, target]) => isBlockingOpencodeV2Target(target))
+      .map(([event]) => event)
+      .toSorted();
+
+    expect(blocking).toEqual(expected.filter((event) => event !== "userPromptExpansion"));
   });
 });

@@ -1,10 +1,15 @@
-// cspell:ignore nothrow -- Bun Shell API
 import { HooksConfig } from "../../types/hooks.js";
 import {
+  buildPayloadClosureLines,
+  buildRunHelperLines,
   buildRunStatement,
-  PRE_TOOL_USE_RESULT_HELPER_LINES,
-  stdinPayloadVariable,
+  hookTimingOf,
+  type RunnableHandler,
+  type StdinPayload,
   validateAndSanitizeMatcher,
+  sessionContextExtrasFor,
+  usesSessionContext,
+  wrapSessionStartLines,
 } from "./opencode-style-generator.js";
 
 /**
@@ -19,10 +24,7 @@ import {
  * option; the per-type checks inside the loop stay, so an older 2.x that
  * ignores it still runs each command only for its own event).
  *
- * Commands run through a private Bun Shell instance (`new Bun.$.Shell()`, the
- * plugin runs inside the Bun-built OpenCode binary) whose working directory is
- * the plugin location's directory, so the global `Bun.$` defaults other
- * plugins see are left alone.
+ * Commands run in the plugin location's directory (see `buildRunHelperLines`).
  *
  * @see https://opencode.ai/v2/docs/build/plugins/
  */
@@ -48,14 +50,26 @@ const OPENCODE_V2_HANDLER_GATES: Record<string, string> = {
 };
 
 /**
- * Canonical events whose command receives a Claude Code-style `PreToolUse`
- * JSON payload on stdin and whose result can deny the call. Throwing from an
- * `execute.before` hook fails the tool call with the error message, which the
- * model sees — the same contract the V1 plugin implements, interpreted by the
- * shared `PRE_TOOL_USE_RESULT_HELPER`.
+ * The V2 counterparts of the V1 stdin payloads (`STDIN_PAYLOADS`), plus
+ * Claude Code's `PostToolUseFailure` input for a failed call.
  */
-const OPENCODE_V2_STDIN_PAYLOAD_EVENTS: Record<string, string> = {
-  preToolUse: "PreToolUse",
+const TOOL_CALL_FIELDS = [
+  "session_id: event.sessionID",
+  "tool_use_id: event.id",
+  "tool_name: event.tool",
+  "tool_input: event.input",
+];
+const OPENCODE_V2_STDIN_PAYLOADS: Record<string, StdinPayload> = {
+  preToolUse: { name: "PreToolUse", fields: TOOL_CALL_FIELDS },
+  postToolUse: {
+    name: "PostToolUse",
+    fields: [...TOOL_CALL_FIELDS, "tool_response: event.result"],
+  },
+  postToolUseFailure: {
+    name: "PostToolUseFailure",
+    fields: [...TOOL_CALL_FIELDS, "error: event.error?.message ?? event.error"],
+  },
+  stop: { name: "Stop", fields: ["session_id: event.data?.sessionID"] },
 };
 
 /**
@@ -80,11 +94,32 @@ const OPENCODE_V2_MATCHABLE_HOOKS: ReadonlySet<string> = new Set([
   "tool:execute.after",
 ]);
 
-type V2Handler = {
-  command: string;
+/** The session a V2 `session.created` / `session.deleted` event is about. */
+const V2_SESSION_ID_EXPRESSION = "event.data?.sessionID";
+
+/**
+ * The `session:context` registration that adds a session's `sessionStart`
+ * context to the system prompt of each of its agent-loop model requests. A
+ * host that cannot register it (no `ctx.session.hook`, or no `context` hook
+ * point) gets a logged error instead of a setup throw, so the plugin's other
+ * hooks, `preToolUse` guards included, still load.
+ */
+const SESSION_CONTEXT_HOOK_LINES: readonly string[] = [
+  "try {",
+  "  __rulesyncRegistrations.push(",
+  '    await ctx.session.hook("context", async (event) => {',
+  "      const context = await __rulesyncSessionContext(event?.sessionID);",
+  '      if (context && Array.isArray(event?.system)) event.system.push({ type: "text", text: context });',
+  "    }),",
+  "  );",
+  "} catch (error) {",
+  '  console.error("[rulesync-hooks] could not register the session context hook; sessionStart output does not reach the model:", error);',
+  "}",
+];
+
+type V2Handler = RunnableHandler & {
   matcher?: string;
   gate?: string;
-  stdinEvent?: string;
 };
 
 /** Wrap a statement in the handler's gate and matcher conditions. */
@@ -108,25 +143,11 @@ function buildHookRegistrationLines(hookPoint: string, handlers: V2Handler[]): s
   const lines: string[] = [];
   lines.push("__rulesyncRegistrations.push(");
   lines.push(`  await ctx.${domain}.hook("${name}", async (event) => {`);
-  // Serialized at most once per invocation, by the first handler that runs.
-  // `stdinEvent` only ever holds a value from the payload table, never user
-  // input, so it is safe to emit as an identifier suffix and a string.
-  const stdinEvents = [
-    ...new Set(handlers.flatMap((handler) => (handler.stdinEvent ? [handler.stdinEvent] : []))),
-  ];
-  for (const stdinEvent of stdinEvents) {
-    const payload = stdinPayloadVariable(stdinEvent);
-    lines.push(`    let ${payload}Cache;`);
-    lines.push(`    const ${payload} = () =>`);
-    lines.push(`      (${payload}Cache ??= JSON.stringify({`);
-    lines.push(`        hook_event_name: "${stdinEvent}",`);
-    lines.push("        session_id: event.sessionID,");
-    lines.push("        tool_use_id: event.id,");
-    lines.push("        tool_name: event.tool,");
-    lines.push("        tool_input: event.input,");
-    lines.push("        cwd: directory,");
-    lines.push("      }));");
-  }
+  lines.push(
+    ...buildPayloadClosureLines({ handlers, cwdExpression: "directory" }).map(
+      (line) => `    ${line}`,
+    ),
+  );
   for (const handler of handlers) {
     lines.push(...wrapInConditions(handler, buildRunStatement(handler), "    "));
   }
@@ -136,36 +157,80 @@ function buildHookRegistrationLines(hookPoint: string, handlers: V2Handler[]): s
 }
 
 /**
- * Emit the event-stream loop. Each command is isolated in its own try/catch so
- * a failing hook neither skips its siblings nor ends the subscription. The
+ * Emit the event-stream loop. Event handlers are non-blocking, so
+ * `__rulesyncRunHook` logs a failing command instead of throwing, and it
+ * neither skips its siblings nor ends the subscription. Each handler also runs
+ * in its own try/catch, so a throw while evaluating its gate or building its
+ * payload, outside `__rulesyncRunHook`, is logged the same way. The
  * subscription passes `types` so the server delivers only the handled events.
+ *
+ * The loop itself never waits for a command, so a slow handler cannot hold back
+ * the events after it: handlers run one after another on
+ * `__rulesyncEventQueue`, in event order, while `sessionStart` starts right
+ * away, outside the queue (so it can overlap other event commands), and its
+ * session's pending context is registered before that session's first model
+ * request asks for it. Handlers still queued at dispose are skipped.
  */
-function buildEventLoopLines(eventHandlers: Map<string, V2Handler[]>): string[] {
+function buildEventLoopLines(
+  eventHandlers: Map<string, V2Handler[]>,
+  usesContext: boolean,
+): string[] {
   const lines: string[] = [];
-  // Event types come from the internal event map, never from user input.
-  const types = [...eventHandlers.keys()].map((eventType) => JSON.stringify(eventType)).join(", ");
+  // Event types come from the internal event map, never from user input. A
+  // deleted session's `sessionStart` context is dropped, so its event is read too.
+  const eventTypes = new Set(eventHandlers.keys());
+  if (usesContext) eventTypes.add("session.deleted");
+  const types = [...eventTypes].map((eventType) => JSON.stringify(eventType)).join(", ");
   lines.push("const __rulesyncEvents = new AbortController();");
+  lines.push("let __rulesyncEventQueue = Promise.resolve();");
   lines.push("void (async () => {");
   lines.push("  for await (const event of ctx.event.subscribe({");
   lines.push(`    types: [${types}],`);
   lines.push("    signal: __rulesyncEvents.signal,");
   lines.push("  })) {");
+  if (usesContext) {
+    lines.push(
+      `    if (event.type === "session.deleted") __rulesyncSessionContexts.delete(${V2_SESSION_ID_EXPRESSION});`,
+    );
+  }
   let isFirst = true;
   for (const [eventType, handlers] of eventHandlers) {
     lines.push(`    ${isFirst ? "if" : "} else if"} (event.type === "${eventType}") {`);
     isFirst = false;
+    const statements = buildPayloadClosureLines({ handlers, cwdExpression: "directory" });
     for (const handler of handlers) {
-      lines.push("      try {");
-      lines.push(...wrapInConditions(handler, buildRunStatement(handler), "        "));
-      lines.push("      } catch (error) {");
-      lines.push(`        console.error("[rulesync-hooks] ${eventType} hook failed:", error);`);
-      lines.push("      }");
+      statements.push("try {");
+      statements.push(...wrapInConditions(handler, buildRunStatement(handler), "  "));
+      statements.push("} catch (error) {");
+      const message = JSON.stringify(`[rulesync-hooks] ${handler.event} hook failed:`);
+      statements.push(`  console.error(${message}, error);`);
+      statements.push("}");
     }
+    const body = usesSessionContext(handlers)
+      ? wrapSessionStartLines(V2_SESSION_ID_EXPRESSION, statements, "void")
+      : [
+          "__rulesyncEventQueue = __rulesyncEventQueue",
+          "  .then(async () => {",
+          // A handler still queued when the plugin is disposed does not start.
+          "    if (__rulesyncEvents.signal.aborted) return;",
+          ...statements.map((line) => `    ${line}`),
+          "  })",
+          `  .catch((error) => console.error(${JSON.stringify(`[rulesync-hooks] ${eventType} event hook failed:`)}, error));`,
+        ];
+    lines.push(...body.map((line) => `      ${line}`));
   }
   lines.push("    }");
   lines.push("  }");
   lines.push("})().catch(() => {});");
   return lines;
+}
+
+/**
+ * Every hook point but `execute.after` runs before its action, which a throw
+ * aborts; the event stream only observes.
+ */
+export function isBlockingOpencodeV2Target(target: string): boolean {
+  return !target.startsWith("event:") && target !== "tool:execute.after";
 }
 
 /** Build the handlers of one canonical event's command definitions. */
@@ -179,7 +244,7 @@ function buildHandlersFor({
   target: string;
 }): V2Handler[] {
   const gate = OPENCODE_V2_HANDLER_GATES[canonicalEvent];
-  const stdinEvent = OPENCODE_V2_STDIN_PAYLOAD_EVENTS[canonicalEvent];
+  const payload = OPENCODE_V2_STDIN_PAYLOADS[canonicalEvent];
   // The shell events and the non-tool hook points have nothing to test a
   // matcher against; matcher-carrying definitions there are skipped, matching
   // the "Skipped matcher hook(s)" warning the processor already emitted.
@@ -194,9 +259,13 @@ function buildHandlersFor({
     if (def.matcher && !matcherSupported) continue;
     handlers.push({
       command: def.command,
+      event: canonicalEvent,
+      blocking: isBlockingOpencodeV2Target(target),
+      ...hookTimingOf(def),
       ...(def.matcher ? { matcher: def.matcher } : {}),
       ...(gate ? { gate } : {}),
-      ...(stdinEvent ? { stdinEvent } : {}),
+      ...(payload ? { payload } : {}),
+      ...sessionContextExtrasFor(canonicalEvent),
     });
   }
   return handlers;
@@ -211,37 +280,36 @@ function buildSetupBodyLines({
   eventHandlers: Map<string, V2Handler[]>;
 }): string[] {
   if (hookHandlers.size === 0 && eventHandlers.size === 0) return [];
-  const usesStdinPayload = [...hookHandlers.values()].some((handlers) =>
-    handlers.some((handler) => handler.stdinEvent !== undefined),
-  );
 
   const body: string[] = [
     "const directory = ctx.location?.directory ?? process.cwd();",
-    "const $ = new Bun.$.Shell();",
-    "$.cwd(directory);",
+    "",
+    ...buildRunHelperLines({
+      handlers: [...hookHandlers.values(), ...eventHandlers.values()].flat(),
+      cwdExpression: "directory",
+    }),
   ];
-  // The deny-aware result helper is defined only when a handler uses it.
-  if (usesStdinPayload) {
-    body.push("", ...PRE_TOOL_USE_RESULT_HELPER_LINES);
-  }
   const usesMatcher = [...hookHandlers.values()].some((handlers) =>
     handlers.some((handler) => handler.matcher !== undefined),
   );
   if (usesMatcher) {
     body.push("", ...TOOL_MATCHER_HELPER_LINES);
   }
+  const usesContext = [...eventHandlers.values()].some(usesSessionContext);
+  const registers = hookHandlers.size > 0 || usesContext;
   const cleanup: string[] = [];
-  if (hookHandlers.size > 0) {
+  if (registers) {
     body.push("", "const __rulesyncRegistrations = [];");
     for (const [hookPoint, handlers] of hookHandlers) {
       body.push(...buildHookRegistrationLines(hookPoint, handlers));
     }
+    if (usesContext) body.push(...SESSION_CONTEXT_HOOK_LINES);
   }
   if (eventHandlers.size > 0) {
-    body.push("", ...buildEventLoopLines(eventHandlers));
+    body.push("", ...buildEventLoopLines(eventHandlers, usesContext));
     cleanup.push("  __rulesyncEvents.abort();");
   }
-  if (hookHandlers.size > 0) {
+  if (registers) {
     cleanup.push(
       "  await Promise.all(__rulesyncRegistrations.map((registration) => registration.dispose()));",
     );

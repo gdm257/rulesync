@@ -1,4 +1,4 @@
-import { nonnegative, z } from "zod/mini";
+import { nonnegative, positive, z } from "zod/mini";
 
 import { invertRecord } from "../utils/own-lookup.js";
 
@@ -164,6 +164,13 @@ export const HookDefinitionSchema = z.looseObject({
   // (defaults to a fast model when omitted). Also forwarded to Qwen Code
   // prompt hooks.
   model: z.optional(safeString),
+  // Qoder `agent` hooks: the tool allow-list of the verifier sub-agent (all
+  // hook-safe tools when omitted) and its turn limit (50 upstream). A turn
+  // count is a positive integer, so anything else is refused at parse time
+  // rather than written into a config Qoder would reject.
+  // https://docs.qoder.com/cli/hooks
+  tools: z.optional(z.array(safeString)),
+  maxTurns: z.optional(z.int().check(positive())),
   // AugmentCode command hooks: extra argv appended to `command` by the runner,
   // so a hook can pass arguments without quoting them into the command string.
   // Accepted by the shipped CLI's validator (`@augmentcode/auggie` 0.33.0),
@@ -223,6 +230,12 @@ export const HookDefinitionSchema = z.looseObject({
   // continue the turn instead of ending it. Added for `PostToolUse` in 2.1.139.
   // https://code.claude.com/docs/en/hooks
   continueOnBlock: z.optional(z.boolean()),
+  // JetBrains Junie: when true, a hook's non-empty stdout must be a JSON
+  // object; anything else counts as a hook failure (which `blockOnError` /
+  // `failClosed` then turns into a block on synchronous PreToolUse and Stop
+  // hooks). Defaults to false upstream.
+  // https://junie.jetbrains.com/docs/junie-cli-hooks.html
+  strictJsonOutput: z.optional(z.boolean()),
 });
 
 export type HookDefinition = z.infer<typeof HookDefinitionSchema>;
@@ -1005,16 +1018,17 @@ export const CONTINUE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertR
  * observers, `gateway_platform_event` and `transform_api_error_classification`.
  * Shell hooks are gated on the same set.
  *
- * Verified against the tag `v0.22.3`: `VALID_HOOKS` holds 46 entries, grown
+ * Verified against the tag `v0.23.2`: `VALID_HOOKS` holds 48 entries, grown
  * from 23 at `v2026.8.3` (v0.20.0) and 37 at `v2026.8.16` (v0.20.2) — v0.21
  * added `agent_loop_stopped` and `on_room_member_activity`, v0.21.5 added
  * `pre_auxiliary_call` and `post_auxiliary_call`, v0.21.6 added
  * `post_gateway_admission`, `on_human_input_request` and
- * `on_human_input_resolved`, and v0.22.3 added `on_session_delete` and
- * `post_compaction`. This list holds 45 of them — see
+ * `on_human_input_resolved`, v0.22.3 added `on_session_delete` and
+ * `post_compaction`, and v0.23.1 added `on_session_open` and
+ * `post_curator_run`. This list holds 47 of them — see
  * {@link HERMESAGENT_SHELL_UNSUPPORTED_HOOK_EVENTS} for the exclusion.
  *
- * @see https://github.com/NousResearch/hermes-agent/blob/v0.22.3/hermes_cli/plugins.py
+ * @see https://github.com/NousResearch/hermes-agent/blob/v0.23.2/hermes_cli/plugins.py
  */
 export const HERMESAGENT_NATIVE_HOOK_EVENTS = [
   "pre_tool_call",
@@ -1039,6 +1053,7 @@ export const HERMESAGENT_NATIVE_HOOK_EVENTS = [
   "on_session_finalize",
   "on_session_reset",
   "on_session_delete",
+  "on_session_open",
   "on_skill_lifecycle",
   "subagent_start",
   "subagent_stop",
@@ -1062,6 +1077,7 @@ export const HERMESAGENT_NATIVE_HOOK_EVENTS = [
   "gateway_platform_event",
   "pre_command",
   "post_compaction",
+  "post_curator_run",
 ] as const;
 
 /**
@@ -1074,8 +1090,8 @@ export const HERMESAGENT_NATIVE_HOOK_EVENTS = [
  * rulesync only ever writes shell hooks, so these are excluded from
  * {@link HERMESAGENT_NATIVE_HOOK_EVENTS} and warned about with their own message.
  *
- * @see https://github.com/NousResearch/hermes-agent/blob/v0.22.3/hermes_cli/plugins.py — `SHELL_UNSUPPORTED_HOOKS`
- * @see https://github.com/NousResearch/hermes-agent/blob/v0.22.3/agent/shell_hooks.py — `_parse_hooks_block`
+ * @see https://github.com/NousResearch/hermes-agent/blob/v0.23.2/hermes_cli/plugins.py — `SHELL_UNSUPPORTED_HOOKS`
+ * @see https://github.com/NousResearch/hermes-agent/blob/v0.23.2/agent/shell_hooks.py — `_parse_hooks_block`
  */
 export const HERMESAGENT_SHELL_UNSUPPORTED_HOOK_EVENTS = [
   "transform_api_error_classification",
@@ -1099,8 +1115,8 @@ export const CANONICAL_TO_HERMESAGENT_EVENT_NAMES: Record<string, string> = {
 /**
  * Hook events supported by Hermes Agent's native Shell Hooks system.
  *
- * Hermes validates hook events against a fixed `VALID_HOOKS` set — 46 entries as
- * of v0.22.3 (tag `v0.22.3`); see {@link HERMESAGENT_NATIVE_HOOK_EVENTS} for the
+ * Hermes validates hook events against a fixed `VALID_HOOKS` set — 48 entries as
+ * of v0.23.2 (tag `v0.23.2`); see {@link HERMESAGENT_NATIVE_HOOK_EVENTS} for the
  * full list. Only the events with a clean 1:1 canonical equivalent are mapped
  * here. All other native events round-trip through `hermesagent.hooks`.
  * @see https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/features/hooks.md
@@ -2100,6 +2116,7 @@ export const CANONICAL_TO_KIRO_IDE_EVENT_NAMES: Record<string, string> = {
   beforeSubmitPrompt: "UserPromptSubmit",
   preToolUse: "PreToolUse",
   postToolUse: "PostToolUse",
+  permissionRequest: "PermissionRequest",
   stop: "Stop",
 } satisfies Partial<Record<HookEvent, string>>;
 
@@ -2109,7 +2126,9 @@ export const CANONICAL_TO_KIRO_IDE_EVENT_NAMES: Record<string, string> = {
  *
  * Kiro exposes PascalCase triggers. rulesync maps the canonical lifecycle
  * events that have a clean 1:1 equivalent: `SessionStart`, `Stop`,
- * `UserPromptSubmit`, `PreToolUse`, and `PostToolUse`. Kiro also documents
+ * `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, and `PermissionRequest`
+ * (Kiro IDE 1.4.236+ and CLI V3 3.4.0+; it takes a Pre Tool Use–style tool
+ * matcher). Kiro also documents
  * file-event (`PostFileCreate`/`PostFileSave`/`PostFileDelete`) and spec-task
  * (`PreTaskExec`/`PostTaskExec`) triggers that have no canonical equivalent;
  * those can still be emitted verbatim via the shared `kiro` override block
@@ -2199,42 +2218,56 @@ export const JUNIE_TO_CANONICAL_EVENT_NAMES: Record<string, string> = invertReco
 /**
  * Map canonical camelCase event names to Mistral Vibe snake_case.
  *
- * Vibe documents three hook events. The canonical `stop` and `subagentStop`
- * events both map to Vibe's `post_agent` (fires after every assistant turn
- * ending without pending tool calls); the adapter tells them apart with the
- * hook's `match` on the agent name (`main` for the main agent).
+ * The canonical `stop` and `subagentStop` events both map to Vibe's
+ * `post_agent` (fires after every assistant turn ending without pending tool
+ * calls); the adapter tells them apart with the hook's `match` on the agent
+ * name (`main` for the main agent). v3.1.1 added `pre_agent`, `notification`,
+ * `session_start` and `session_end`, and v3.1.3 added `pre_llm` and
+ * `post_llm`.
  *
- * These are the v2.21.0 names; the pre-2.21.0 spellings (`before_tool`,
+ * These are the v2.21.0+ names; the pre-2.21.0 spellings (`before_tool`,
  * `after_tool`, `post_agent_turn`) are rejected by Vibe's strict `HookType`
  * enum.
- * @see https://github.com/mistralai/mistral-vibe/blob/main/README.md
+ * @see https://github.com/mistralai/mistral-vibe/blob/v3.1.3/vibe/core/hooks/models.py
  */
 export const CANONICAL_TO_VIBE_EVENT_NAMES: Record<string, string> = {
   preToolUse: "pre_tool",
   postToolUse: "post_tool",
   stop: "post_agent",
   subagentStop: "post_agent",
+  beforeSubmitPrompt: "pre_agent",
+  notification: "notification",
+  sessionStart: "session_start",
+  sessionEnd: "session_end",
+  preModelInvocation: "pre_llm",
+  postModelInvocation: "post_llm",
 } satisfies Partial<Record<HookEvent, string>>;
 
 /**
  * Hook events supported by Mistral Vibe (mistral-vibe).
  *
- * Vibe exposes three hook events in `.vibe/hooks.toml`: `pre_tool` ←
- * `preToolUse`, `post_tool` ← `postToolUse`, and `post_agent` ← `stop` /
- * `subagentStop`. `post_agent` fires after every assistant turn that ends
- * without pending tool calls, for the main agent and (since v3.0.2) for every
- * subagent. v3.0.3 lets a `post_agent` hook take a `match` on the agent that
- * finished its turn: the reserved alias `main` selects the main agent, so
- * canonical `stop` becomes `post_agent` with `match = "main"`, and a canonical
- * `subagentStop` with a matcher becomes `post_agent` with that agent name as
- * `match`. Only the tool events (`pre_tool`/`post_tool`) carry the `strict`
- * flag. Only `type: "command"` hooks are relevant.
+ * Vibe reads hooks from `.vibe/hooks.toml`: `pre_tool` ← `preToolUse`,
+ * `post_tool` ← `postToolUse`, `post_agent` ← `stop` / `subagentStop`,
+ * `pre_agent` ← `beforeSubmitPrompt`, `notification` ← `notification`,
+ * `session_start` ← `sessionStart`, `session_end` ← `sessionEnd`, `pre_llm` ←
+ * `preModelInvocation` and `post_llm` ← `postModelInvocation`.
  *
- * v2.21.0 graduated hooks from experimental and renamed all three types
- * (`before_tool` → `pre_tool`, `after_tool` → `post_tool`, `post_agent_turn` →
- * `post_agent`). `HookType` is a strict enum, so an entry using an old name is
- * rejected outright and reported as a `HookConfigIssue`.
- * @see https://github.com/mistralai/mistral-vibe/blob/v3.0.3/README.md
+ * `post_agent`, `pre_agent`, `pre_llm` and `post_llm` take a `match` on the
+ * agent whose turn it is: the reserved alias `main` selects the main agent, so
+ * canonical `stop` and `beforeSubmitPrompt` are written with `match = "main"`.
+ * `session_start` matches the source (`startup` / `resume` / `clear` /
+ * `fork`), `session_end` the reason (`exit` / `clear` / `other`) and
+ * `notification` the notification type (`approval_requested` /
+ * `question_asked` / `turn_completed` / `turn_failed`). The `strict` flag is
+ * valid on `pre_tool`, `post_tool`, `pre_agent`, `pre_llm` and `post_llm`
+ * (`STRICT_HOOK_TYPES`). Only `type: "command"` hooks are relevant.
+ *
+ * v2.21.0 graduated hooks from experimental and renamed all three original
+ * types (`before_tool` → `pre_tool`, `after_tool` → `post_tool`,
+ * `post_agent_turn` → `post_agent`). `HookType` is a strict enum, so an entry
+ * using an old name is rejected outright and reported as a `HookConfigIssue`.
+ * @see https://github.com/mistralai/mistral-vibe/blob/v3.1.3/vibe/core/hooks/models.py
+ * @see https://github.com/mistralai/mistral-vibe/blob/v3.1.3/vibe/plugins/builtins/vibe/skills/vibe/SKILL.md
  */
 export const VIBE_HOOK_EVENTS: readonly HookEvent[] = eventsOf(CANONICAL_TO_VIBE_EVENT_NAMES);
 

@@ -530,13 +530,15 @@ describe("E2E: hooks", () => {
     const testDir = getTestDir();
 
     // Vibe supports pre_tool/post_tool/post_agent (← preToolUse/
-    // postToolUse/stop). It emits a flat `[[hooks]]` TOML array, not JSON.
+    // postToolUse/stop) and, since v3.1, session_start and the other lifecycle
+    // types. It emits a flat `[[hooks]]` TOML array, not JSON.
     const hooksContent = JSON.stringify(
       {
         version: 1,
         hooks: {
           preToolUse: [{ command: ".rulesync/hooks/audit.sh", matcher: "bash" }],
           stop: [{ command: ".rulesync/hooks/session-start.sh" }],
+          sessionStart: [{ command: ".rulesync/hooks/on-start.sh", matcher: "startup" }],
         },
       },
       null,
@@ -550,6 +552,8 @@ describe("E2E: hooks", () => {
     // Snake_case event types and the matcher mapped to `match`.
     expect(generatedContent).toContain('type = "pre_tool"');
     expect(generatedContent).toContain('type = "post_agent"');
+    expect(generatedContent).toContain('type = "session_start"');
+    expect(generatedContent).toContain('match = "startup"');
     // A canonical shell matcher also catches background commands.
     expect(generatedContent).toContain('match = "re:bash|process_start"');
     expect(generatedContent).toContain(".rulesync/hooks/audit.sh");
@@ -1475,6 +1479,9 @@ describe("E2E: hooks (global mode)", () => {
     },
   );
 
+  const crushUserConfigPath = (homeDir: string) => join(homeDir, ".config", "crush", "crush.json");
+
+  // Covers global generation of a matcher-scoped `preToolUse` hook into the Crush user config.
   it("should generate crush hooks in the user config", async () => {
     const projectDir = getProjectDir();
     const homeDir = getHomeDir();
@@ -1499,12 +1506,52 @@ describe("E2E: hooks (global mode)", () => {
       env: { HOME_DIR: homeDir },
     });
 
-    const parsed = JSON.parse(
-      await readFileContent(join(homeDir, ".config", "crush", "crush.json")),
-    );
+    const parsed = JSON.parse(await readFileContent(crushUserConfigPath(homeDir)));
     expect(parsed.hooks.PreToolUse).toEqual([
       { matcher: "bash", command: ".rulesync/hooks/audit.sh" },
     ]);
+  });
+
+  // Covers the global import -> generate round trip, including the `stop` <-> `TurnEnd` mapping.
+  it("should round-trip crush lifecycle hooks in the user config", async () => {
+    const homeDir = getHomeDir();
+    const configPath = crushUserConfigPath(homeDir);
+    const hooks = {
+      SessionStart: [{ command: "echo start" }],
+      TurnEnd: [{ command: "echo done" }],
+    };
+    const options = { debug: true };
+    await writeFileContent(configPath, JSON.stringify({ hooks, options }));
+
+    await runImport({
+      target: "crush",
+      features: "hooks",
+      global: true,
+      env: { HOME_DIR: homeDir },
+    });
+
+    const imported = JSON.parse(
+      await readFileContent(join(homeDir, RULESYNC_HOOKS_RELATIVE_FILE_PATH)),
+    );
+    expect(imported.hooks).toEqual({
+      sessionStart: [{ type: "command", command: "echo start" }],
+      stop: [{ type: "command", command: "echo done" }],
+    });
+    expect(imported.crush).toBeUndefined();
+
+    // Remove the existing native hooks so the assertions prove generation wrote them back.
+    await writeFileContent(configPath, JSON.stringify({ options }));
+    await runGenerate({
+      target: "crush",
+      features: "hooks",
+      global: true,
+      inputRoots: [join(homeDir, RULESYNC_RELATIVE_DIR_PATH)],
+      env: { HOME_DIR: homeDir },
+    });
+
+    const generated = JSON.parse(await readFileContent(configPath));
+    expect(generated.hooks).toEqual(hooks);
+    expect(generated.options).toEqual(options);
   });
 
   it("should generate pool hooks in the user settings", async () => {

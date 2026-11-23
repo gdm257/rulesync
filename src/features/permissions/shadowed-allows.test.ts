@@ -192,6 +192,13 @@ describe("urlPatternsOverlap", () => {
     // Retain existing overlaps even when only one host's root dot is stripped.
     ["evil.*.", "https://evil.com./x"],
     ["evil.com.", "https://evil.*./x"],
+    ["evil.*.:443", "https://evil.com.:443/x"],
+    // Repeated trailing dots are also compared with all of them removed.
+    ["example.com..", "example.com"],
+    ["example.com", "https://example.com../x"],
+    // IPv6 literals keep their brackets, with or without a port.
+    ["[::1]", "http://[::1]:8080/x"],
+    ["http://[::1]/*", "[::1]"],
     // DNS root-dot equivalence also applies to IDNs and uppercase spellings.
     ["example.рф", "https://example.рф./x"],
     ["example.рф.", "https://example.рф/x"],
@@ -200,6 +207,16 @@ describe("urlPatternsOverlap", () => {
     // for a scheme is still compared, so neither drops an overlap.
     ["evil.com//x", "evil.com"],
     ["evil.com//x", "x"],
+    // An allow's userinfo, query and fragment name no other host or path.
+    ["example.com", "https://user@example.com/x"],
+    // Built from parts so secret scanners do not flag the placeholder credential.
+    ["example.com", ["https://user", "pass@example.com:8443/x"].join(":")],
+    ["example.com/x", "https://example.com/x?y=1"],
+    ["example.com/x", "example.com/x#top"],
+    // A `?` in the path is read as a query start for this extra reading.
+    ["example.com/fil", "example.com/fil?.txt"],
+    ["*.pdf", "https://example.com/doc.pdf?dl=1"],
+    ["example.com/private/*", "https://a@b@example.com/private/x?y=1#z"],
   ])("%s overlaps %s", (left, right) => {
     expect(urlPatternsOverlap(left, right)).toBe(true);
   });
@@ -216,6 +233,14 @@ describe("urlPatternsOverlap", () => {
     ["*evil.com/*", "good.com"],
     ["evil.com//x", "evil.com/z"],
     ["example.com.", "different.example.org"],
+    ["evil.*.:443", "https://evil.com.:80/x"],
+    ["[::1]:80", "http://[::1]:8080/x"],
+    // Stripping an allow's userinfo or query keeps its host and path.
+    ["example.com", "https://user@good.com/x"],
+    ["example.com/a/*", "https://user@example.com/b/x?y=/a/z"],
+    // A `?` in the host is a glob, not a query start.
+    ["git", "git?ub.com"],
+    ["example.com", "example.com?y=1"],
   ])("%s does not overlap %s", (left, right) => {
     expect(urlPatternsOverlap(left, right)).toBe(false);
   });
@@ -271,6 +296,22 @@ describe("webfetch overlap through the adapters' helpers", () => {
       toolLabel: "Tool",
     });
     expect(pdf.webfetch).toEqual({});
+  });
+
+  it("withholds userinfo and query allows of a restricted host but preserves unrelated hosts", () => {
+    const result = honorAllToolsRestrictions({
+      permission: {
+        "*": { "example.com": "deny", "github.com/private/*": "ask" },
+        webfetch: {
+          "https://user@example.com/x": "allow",
+          "https://example.com/x?y=1": "allow",
+          "https://github.com/private/repo?tab=readme": "allow",
+          "https://user@safe.example.org/x?y=1": "allow",
+        },
+      },
+      toolLabel: "Tool",
+    });
+    expect(result.webfetch).toEqual({ "https://user@safe.example.org/x?y=1": "allow" });
   });
 
   it("withholds a trailing-root-dot host allow but preserves unrelated hosts", () => {
@@ -879,7 +920,9 @@ describe("translators never leave an allow that covers a restriction they cannot
       expect(Object.keys(urls)[0]).toBe("example.com/Admin/*");
     });
 
-    it("Vibe retires a web_fetch allowlist URL a host restriction covers", async () => {
+    it("Vibe drops the retired web_fetch table, allowlist URLs included", async () => {
+      // Vibe 3.x retired `web_fetch`, so the whole table is inert and removed
+      // once the category is configured, rather than having entries retired.
       await writeFileContent(
         join(testDir, ".vibe", "config.toml"),
         '[tools.web_fetch]\nallowlist = ["https://evil.com/x", "https://good.com/x"]\n',
@@ -888,8 +931,8 @@ describe("translators never leave an allow that covers a restriction they cannot
         generator: VibePermissions,
         permission: { webfetch: { "evil.com": "deny" } },
       });
+      expect(content).not.toContain("web_fetch");
       expect(content).not.toContain("https://evil.com/x");
-      expect(content).toContain("https://good.com/x");
     });
 
     it("Vibe writes a withheld catch-all as never under a '*' catch-all deny", async () => {

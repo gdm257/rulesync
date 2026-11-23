@@ -1,6 +1,6 @@
 {
   "name": "rulesync",
-  "version": "43.9.1",
+  "version": "43.12.0",
   "description": "Unified AI rules management CLI tool that generates configuration files for various AI development tools",
   "keywords": [
     "ai",
@@ -113,7 +113,7 @@
     "oxlint": "catalog:",
     "repomix": "1.19.0",
     "resend": "6.38.0",
-    "secretlint": "13.1.0",
+    "secretlint": "14.0.1",
     "simple-git": "4.0.2",
     "sort-package-json": "4.1.0",
     "tsx": "4.23.15",

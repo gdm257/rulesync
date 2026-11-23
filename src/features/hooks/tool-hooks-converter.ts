@@ -13,6 +13,7 @@ import {
 import type { Logger } from "../../utils/logger.js";
 import { compact } from "../../utils/object.js";
 import { lookupOwn } from "../../utils/own-lookup.js";
+import { isPrototypePollutionKey } from "../../utils/prototype-pollution.js";
 import { quoteValueForWarning } from "../../utils/quote-value.js";
 import { isPlainObject, isStringArray } from "../../utils/type-guards.js";
 import { anchorDotPaths, importProjectDirVariable } from "./hook-command-paths.js";
@@ -63,7 +64,8 @@ export type ToolHooksConverterConfig = {
       | "once"
       | "asyncRewake"
       | "continueOnBlock"
-      | "enabled";
+      | "enabled"
+      | "strictJsonOutput";
     readonly tool: string;
     /** Emit only on `command` hooks, for a field the tool documents there only. */
     readonly commandOnly?: boolean;
@@ -125,10 +127,16 @@ export type ToolHooksConverterConfig = {
    * is what an authored value is validated against.
    */
   numberPassthroughFields?: ReadonlyArray<{
-    readonly canonical: "additionalContextLimit";
+    readonly canonical: "additionalContextLimit" | "maxTurns";
     readonly tool: string;
     /** Emit only on `command` hooks, for a field the tool documents there only. */
     readonly commandOnly?: boolean;
+    /**
+     * Hook types the tool documents the field on, for a field that belongs to
+     * another hook type than `command` (Qoder's agent-hook `maxTurns`);
+     * unrestricted when absent.
+     */
+    readonly hookTypes?: ReadonlySet<HookType>;
   }>;
   /**
    * Per-hook string fields to carry through the round-trip, each mapping a
@@ -189,10 +197,16 @@ export type ToolHooksConverterConfig = {
    */
   skippedWhenFields?: ReadonlyArray<"if">;
   arrayPassthroughFields?: ReadonlyArray<{
-    readonly canonical: "args";
+    readonly canonical: "args" | "tools";
     readonly tool: string;
     /** Emit only on `command` hooks, for a field the tool documents there only. */
     readonly commandOnly?: boolean;
+    /**
+     * Hook types the tool documents the field on, for a field that belongs to
+     * another hook type than `command` (Qoder's agent-hook `tools`);
+     * unrestricted when absent.
+     */
+    readonly hookTypes?: ReadonlySet<HookType>;
   }>;
   /**
    * Per-hook string-map fields to carry through the round-trip. Only plain
@@ -565,6 +579,7 @@ type PassthroughFieldSpec = {
   readonly canonical: string;
   readonly tool: string;
   readonly commandOnly?: boolean;
+  readonly hookTypes?: ReadonlySet<HookType>;
   readonly maxLength?: number;
   readonly collapseWhitespaceForLength?: boolean;
   readonly onlyWithFlag?: "asyncRewake";
@@ -587,19 +602,46 @@ function describeEvents(names: ReadonlySet<string>): string {
   return [...names].map((name) => `"${name}"`).join(", ");
 }
 
+const COMMAND_HOOK_TYPES: ReadonlySet<HookType> = new Set(["command"]);
+
 /**
- * Whether a field registered for `command` hooks only applies to this hook.
- * Applied on both export and import: a value imported into a canonical field
- * the exporter would then drop is silently deleted on the next generate.
+ * The hook types a field is documented on, or `undefined` when unrestricted.
+ * `commandOnly` is shorthand for `command` alone.
+ */
+function documentedHookTypes({
+  commandOnly,
+  hookTypes,
+}: {
+  commandOnly?: boolean;
+  hookTypes?: ReadonlySet<HookType>;
+}): ReadonlySet<HookType> | undefined {
+  return commandOnly === true ? COMMAND_HOOK_TYPES : hookTypes;
+}
+
+/** Quote the hook types a restricted field is documented on, for a warning. */
+function describeDocumentedHookTypes(spec: {
+  commandOnly?: boolean;
+  hookTypes?: ReadonlySet<HookType>;
+}): string {
+  return describeEvents(documentedHookTypes(spec) ?? COMMAND_HOOK_TYPES);
+}
+
+/**
+ * Whether a field registered for some hook types only (`command` hooks, or
+ * the listed `hookTypes`) applies to this hook. Applied on both export and
+ * import: a value imported into a canonical field the exporter would then
+ * drop is silently deleted on the next generate.
  */
 function isFieldApplicable({
   commandOnly,
+  hookTypes,
   hookType,
 }: {
   commandOnly: boolean | undefined;
+  hookTypes?: ReadonlySet<HookType>;
   hookType: HookType;
 }): boolean {
-  return commandOnly !== true || hookType === "command";
+  return documentedHookTypes({ commandOnly, hookTypes })?.has(hookType) ?? true;
 }
 
 /**
@@ -641,6 +683,7 @@ function emitPassthroughFields<TValue>({
     canonical,
     tool,
     commandOnly,
+    hookTypes,
     maxLength,
     collapseWhitespaceForLength,
     onlyWithFlag,
@@ -650,10 +693,11 @@ function emitPassthroughFields<TValue>({
     if (value === undefined) {
       continue;
     }
-    if (!isFieldApplicable({ commandOnly, hookType })) {
+    if (!isFieldApplicable({ commandOnly, hookTypes, hookType })) {
       warn?.(
         `Dropping "${canonical}" from a "${hookType}" hook on "${eventName}": this tool documents ` +
-          `"${tool}" on "command" hooks only, so it is not generated.`,
+          `"${tool}" on ${describeDocumentedHookTypes({ commandOnly, hookTypes })} hooks only, ` +
+          `so it is not generated.`,
       );
       continue;
     }
@@ -700,8 +744,8 @@ function emitPassthroughFields<TValue>({
   return Object.fromEntries(
     fields
       .filter(
-        ({ canonical, commandOnly, events }) =>
-          isFieldApplicable({ commandOnly, hookType }) &&
+        ({ canonical, commandOnly, hookTypes, events }) =>
+          isFieldApplicable({ commandOnly, hookTypes, hookType }) &&
           isEventApplicable({ events, eventName }) &&
           isValid({ value: def[canonical], canonical }),
       )
@@ -733,21 +777,23 @@ function importPassthroughFields<TValue>({
   describeInvalid?: (args: { tool: string; canonical: string; value: unknown }) => string;
   warn?: (message: string) => void;
 }): Record<string, TValue> {
-  const typeApplicable = fields.filter(({ commandOnly }) =>
-    isFieldApplicable({ commandOnly, hookType }),
+  const typeApplicable = fields.filter(({ commandOnly, hookTypes }) =>
+    isFieldApplicable({ commandOnly, hookTypes, hookType }),
   );
   const applicable = typeApplicable.filter(({ events }) =>
     isEventApplicable({ events, eventName }),
   );
-  const skipped = fields.filter(({ commandOnly }) => !isFieldApplicable({ commandOnly, hookType }));
+  const skipped = fields.filter(
+    ({ commandOnly, hookTypes }) => !isFieldApplicable({ commandOnly, hookTypes, hookType }),
+  );
   // Warned rather than dropped silently, for the callers that thread a logger
   // through: neither an inapplicable nor an unusable value survives the import,
   // so it is gone from the canonical config the next generate reads.
-  for (const { tool } of skipped) {
+  for (const { tool, commandOnly, hookTypes } of skipped) {
     if (h[tool] !== undefined) {
       warn?.(
         `Dropping "${tool}" from an imported "${hookType}" hook: this tool documents it on ` +
-          `"command" hooks only, so it is not imported.`,
+          `${describeDocumentedHookTypes({ commandOnly, hookTypes })} hooks only, so it is not imported.`,
       );
     }
   }
@@ -1053,7 +1099,7 @@ function isSupportedHookType({
   return converterConfig.supportedHookTypes?.has(type ?? "command") ?? true;
 }
 
-type KeywordPassthroughFieldSpec = NonNullable<
+export type KeywordPassthroughFieldSpec = NonNullable<
   ToolHooksConverterConfig["keywordPassthroughFields"]
 >[number];
 
@@ -1081,17 +1127,11 @@ function isKeywordFieldApplicable({
 }): boolean {
   const { canonical, tool, commandOnly, hookTypes, events, ignoredEvents, ignoredWhenFlags } = spec;
   const field = direction === "generated" ? canonical : tool;
-  if (!isFieldApplicable({ commandOnly, hookType })) {
+  if (!isFieldApplicable({ commandOnly, hookTypes, hookType })) {
     warn?.(
       `Dropping "${field}" from a "${hookType}" hook on "${eventName}": this tool documents ` +
-        `"${tool}" on "command" hooks only, so it is not ${direction}.`,
-    );
-    return false;
-  }
-  if (hookTypes !== undefined && !hookTypes.has(hookType)) {
-    warn?.(
-      `Dropping "${field}" from a "${hookType}" hook on "${eventName}": this tool documents ` +
-        `"${tool}" on ${describeEvents(hookTypes)} hooks only, so it is not ${direction}.`,
+        `"${tool}" on ${describeDocumentedHookTypes({ commandOnly, hookTypes })} hooks only, ` +
+        `so it is not ${direction}.`,
     );
     return false;
   }
@@ -1127,7 +1167,7 @@ function isKeywordFieldApplicable({
  * tool would not honour on this hook is warned about, like the other kinds;
  * a `false` there is dropped silently, since omitting it changes nothing.
  */
-function emitKeywordFields({
+export function emitKeywordFields({
   def,
   hookType,
   eventName,
@@ -1168,7 +1208,7 @@ function emitKeywordFields({
  * read; anything else is warned about and dropped, so a typo in a hand-written
  * tool file never lands in `.rulesync/hooks.*` as a boolean it did not mean.
  */
-function importKeywordFields({
+export function importKeywordFields({
   h,
   hookType,
   eventName,
@@ -1392,7 +1432,7 @@ function buildToolHooks({
 /**
  * A `warn` that says each distinct thing once per conversion.
  */
-function warnOnce(logger: Logger | undefined): (message: string) => void {
+export function warnOnce(logger: Logger | undefined): (message: string) => void {
   const seen = new Set<string>();
   return (message) => {
     if (seen.has(message)) {
@@ -2079,21 +2119,34 @@ function toolMatcherEntryToCanonical({
  * tool-native keys through verbatim — so documented native triggers (e.g.
  * kiro-ide's `PostFileSave`) survive an import → generate round-trip instead
  * of failing canonical validation.
+ *
+ * An event key named `__proto__`, `constructor` or `prototype` is dropped with
+ * a warning: no tool documents such an event, and carrying it into
+ * `.rulesync/hooks.jsonc` would make the next `generate` fail the
+ * prototype-pollution key validation.
  */
 export function buildImportedHooksConfig({
   hooks,
   overrideKey,
   version = 1,
   extraOverride,
+  logger,
 }: {
   hooks: HooksConfig["hooks"];
   overrideKey: string;
   version?: number;
   extraOverride?: Record<string, unknown>;
+  logger?: Logger;
 }): HooksConfig {
   const canonical: HooksConfig["hooks"] = {};
   const native: HooksConfig["hooks"] = {};
   for (const [event, defs] of Object.entries(hooks)) {
+    if (isPrototypePollutionKey(event)) {
+      logger?.warn(
+        `Skipping imported ${overrideKey} hooks event ${quoteValueForWarning(event)}: reserved key names cannot be used as hook events.`,
+      );
+      continue;
+    }
     if (isHookEvent(event)) {
       canonical[event] = defs;
     } else {
